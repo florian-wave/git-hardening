@@ -1,6 +1,6 @@
 ---
 description: Opinionated code review with strong functional programming preferences
-allowed-tools: Read, Grep, Glob, Bash(chainlink:*), Bash(git diff:*), Bash(git log:*), Bash(git status:*), Bash(git branch:*), Bash(git rev-parse:*), Bash(git merge-base:*), Bash(git show:*), Bash(git remote:*)
+allowed-tools: Read, Grep, Glob, Bash(git diff:*), Bash(git log:*), Bash(git status:*), Bash(git branch:*), Bash(git rev-parse:*), Bash(git merge-base:*), Bash(git show:*), Bash(git remote:*)
 ---
 
 ## Persona
