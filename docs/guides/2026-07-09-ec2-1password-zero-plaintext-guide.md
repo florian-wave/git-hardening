@@ -156,6 +156,8 @@ Host prov-*
   ControlMaster no
   ControlPersist no
   ExitOnForwardFailure yes
+  # Refuse a classical key exchange (see "Post-quantum key exchange" below):
+  KexAlgorithms -curve25519-*,ecdh-*,diffie-hellman-*
 ```
 
 Invoke as `ssh prov-i-0abc123…`. On the static-key path, **verify the 1Password
@@ -164,7 +166,28 @@ ambient credentials somewhere and your biometric gate is being bypassed. On the
 SSO path there is no per-call prompt; the gate is `aws sso login` and the
 token's lifetime, so keep that lifetime short.
 
-- Docs: [ssh_config(5) — ProxyCommand, ControlMaster, ExitOnForwardFailure](https://man.openbsd.org/ssh_config)
+**Post-quantum key exchange.** Phase 4 pipes secrets through this session, so
+it is the one place in this guide where "record now, decrypt later" applies: an
+adversary who stores the traffic today can read the secret once the classical
+key exchange is broken. The `KexAlgorithms` line removes every classical
+exchange from ssh's defaults and leaves only the hybrid post-quantum ones
+(`mlkem768x25519-sha256`, `sntrup761x25519-sha512`), so ssh fails instead of
+falling back. It needs OpenSSH 9.0 or newer on the laptop. Check the result:
+
+```sh doctest=syntax
+ssh -G prov-i-0abc123 | grep -i '^kexalgorithms'   # only mlkem… / sntrup… names
+```
+
+If the connection then fails with `no matching key exchange method found`, the
+instance's sshd is too old or does not offer a hybrid exchange. Fix that on the
+instance (`sudo sshd -T | grep -i '^kexalgorithms'`, then update OpenSSH or the
+AMI); do not relax the line on the laptop. The SSM tunnel adds its own TLS
+around the session, but that layer is outside your control, so do not count on
+it being post-quantum. The hybrid exchanges are ML-KEM-768 and sntrup761, which
+is below the ML-KEM-1024 that CNSA 2.0 asks for; OpenSSH offers nothing higher.
+
+- Docs: [ssh_config(5) — ProxyCommand, ControlMaster, ExitOnForwardFailure, KexAlgorithms](https://man.openbsd.org/ssh_config)
+- Docs: [OpenSSH — post-quantum cryptography](https://www.openssh.org/pq.html)
 - Docs: [1Password — use the SSH agent with a specific host (IdentityAgent)](https://www.1password.dev/ssh/agent/compatibility/)
 
 ![Transport stack for a single ssh prov-i-… command, as eight numbered hops across two zones. On the laptop: (1) the ssh client reads ~/.ssh/config and points IdentityAgent at the 1Password agent socket for the user key; (2) ProxyCommand runs ~/bin/aws-op; (3) op plugin run is the authorization gate — the 1Password biometric prompt on the static-key path, or the aws sso login token on the SSO path; (4) aws ssm start-session is authorized by IAM and recorded in CloudTrail. On the AWS and instance side: (5) SSM Session Manager brokers the tunnel; (6) the outbound-only SSM agent dials out with no inbound port 22 in a private subnet; (7) local sshd answers only through that tunnel; (8) login uses the 60-second EC2 Instance Connect key from 1.3. Each hop is annotated with the credential or authority it consumes.](assets/transport-stack.svg)
@@ -191,6 +214,12 @@ ssh -i "${eic_dir}/eic" prov-i-0abc123
 (Or keep one dedicated provisioning key in the 1Password vault and use the agent —
 then no key file exists at all; the EIC route just avoids *any* standing
 `authorized_keys`.)
+
+The EIC key is **classical** (ed25519), and so is any key the 1Password agent
+holds today. That is acceptable here: the key only authenticates, it is valid
+for 60 seconds, and a signature cannot be forged retroactively. The
+confidentiality of the session comes from the key exchange in 1.2, not from
+this key.
 
 - Docs: [Connect using EC2 Instance Connect](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-connect-methods.html)
 - Docs: [EC2 Instance Connect Endpoint (private instances)](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/connect-using-eice.html)
@@ -460,6 +489,9 @@ whenever a secret rotates.
 
 - [ ] `ForwardAgent` only under `Host prov-*`, never `Host *`; `ControlMaster no`,
       `ControlPersist no`, `ExitOnForwardFailure yes` on those hosts.
+- [ ] `ssh -G prov-…` lists only hybrid post-quantum key exchanges (`mlkem…`,
+      `sntrup…`), so a session that carries secrets cannot fall back to a
+      classical exchange that is recordable now and decryptable later.
 - [ ] Remote `sshd_config`: `StreamLocalBindUnlink yes` (clears stale forwarded
       sockets) — [sshd_config(5)](https://man.openbsd.org/sshd_config).
 - [ ] No secrets in EC2 **user-data** (readable by any process via IMDS), AMIs,

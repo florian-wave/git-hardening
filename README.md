@@ -39,22 +39,26 @@ The script runs in two phases:
 | Category | What it does |
 |---|---|
 | **Identity** | `user.useConfigOnly=true` — prevents commits without explicit identity |
+| **Git version** | Checks the installed git against every upstream client-side security release (May 2024 clone RCE, Jan 2025 credential leaks, Jul 2025 submodule RCE) with per-track minimums. Vendor builds such as Apple Git are judged by their upstream base. Config cannot make up for an unpatched git, so this is security tier. Distro-packaged git (dpkg/rpm/apk/pacman) is hygiene tier, since distributions backport fixes without changing the version |
 | **Object integrity** | `fsckObjects` on transfer/fetch/receive, `transfer.bundleURI=false`, `fetch.prune=true` |
-| **Protocol restrictions** | Default-deny policy: only HTTPS and SSH. Blocks `git://` and `ext://`. Forces `protocol.version=2` |
-| **Filesystem protection** | `core.protectNTFS`, `core.protectHFS`, `core.fsmonitor=false`, `core.symlinks=false` (interactive-only) |
-| **Hook control** | Redirects `core.hooksPath` to `~/.config/git/hooks` so malicious repo hooks don't auto-run, and installs dispatch stubs that forward each hook type to the repo's own `.git/hooks/` so legitimate per-repo hooks (husky, lefthook, pre-commit) keep working |
-| **Pre-commit hook** | Installs gitleaks secret scanner as global pre-commit hook (warns loudly if gitleaks is absent; `SKIP_GITLEAKS=1` bypass), then dispatches to any repo-local pre-commit hook |
-| **Repository safety** | `safe.bareRepository=explicit`, `submodule.recurse=false`, detects/removes `safe.directory=*` wildcard |
-| **Pull/merge hardening** | `pull.ff=only`, `merge.ff=only` — refuses non-fast-forward merges |
-| **Transport security** | Rewrites `http://` to `https://`, enforces `http.sslVerify=true` |
-| **Credential storage** | Platform-detected secure helper (`osxkeychain` on macOS, `libsecret` on Linux). Warns if using plaintext `store` |
-| **Secret inventory** | Scans for plaintext developer credentials beyond SSH keys (AWS/GCP/cloud-CLI/registry tokens, kubeconfig, Docker, DB passwords, `~/.git-credentials`, `~/.netrc`, `.env` …); reports kind+path only, offers `chmod 600`, prints 1Password migration steps (see below) |
-| **Global gitignore** | Creates `~/.config/git/ignore` with patterns for secrets, credentials, and OS/IDE artifacts |
+| **Protocol restrictions** | Default-deny policy: only HTTPS and SSH. Blocks `git://` and `ext://`. The audit computes each protocol's *effective* policy, so an unset key that git already defaults safely is not a finding. `protocol.version=2` is pinned as a preference only |
+| **Filesystem protection** | `core.protectNTFS`, `core.protectHFS` (hygiene: they only matter on foreign volumes). `core.symlinks=false` is offered only while git lacks the CVE-2024-32002 fix, interactively, default No. `core.fsmonitor` is no longer pinned; `true` (git's built-in daemon) is fine |
+| **Hook control** | Redirects `core.hooksPath` to `~/.config/git/hooks` so hooks planted in a git dir don't run. Trust-gated dispatch stubs forward to a repository's own hooks **only after you opt that repository in** with `git config dev-harden.trustLocalHooks true`. Local config is never transferred by clone. Stubs read hooks from the common git dir, so linked worktrees work |
+| **Pre-commit / pre-push hooks** | gitleaks scans the staged diff on commit and **every pushed commit** on push (which catches `--no-verify`, IDE commits, amends and rebases). A new branch is compared against the remote being pushed to, so commits another remote already has are still scanned. Both warn loudly if gitleaks is absent, honour `SKIP_GITLEAKS=1`, then use the same trust-gated dispatch |
+| **Repository safety** | `safe.bareRepository=explicit`, `submodule.recurse=false`, detects/removes `safe.directory=*` in any scope |
+| **Pull hardening** | `pull.ff=only` — refuses non-fast-forward pulls. (`merge.ff=only` is no longer set: it blocks ordinary merges and protects against nothing `pull.ff` misses) |
+| **Transport security** | Rewrites `http://` to `https://`, enforces `http.sslVerify=true`, flags URL-scoped `http.<url>.sslVerify=false`. Reports whether the TLS library behind git's HTTPS transport can do post-quantum key exchange (advisory: on macOS it cannot) |
+| **Post-quantum key exchange** | Audits the effective SSH `KexAlgorithms` and puts the hybrid exchanges (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`) first, keeping the classical fallback. Refusing classical exchange outright is an interactive opt-in that `-y` never applies, because it locks out servers without one. See [Post-quantum readiness](#post-quantum-readiness) |
+| **Environment overrides** | Flags `GIT_SSL_NO_VERIFY`, a `GIT_ALLOW_PROTOCOL` listing anything but `https`/`ssh`, a `GIT_SSH_COMMAND` (or `core.sshCommand`) that disables host key checking, and injected config (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`) that silently defeat these settings, in the live environment and in shell rc files |
+| **Credential storage** | Platform-detected secure helper (`osxkeychain` on macOS, `libsecret` on Linux). Audits **every** helper git will run, from the system and global scopes and URL-scoped `credential.<url>.helper` entries, and replaces a plaintext `store` wherever it comes from |
+| **Secret inventory** | Scans for plaintext developer credentials beyond SSH keys (AWS keys in `credentials` *and* `config`, gcloud's `credentials.db`, Azure CLI token cache, Vault, rclone, wrangler, Netlify, Vercel, Fly.io, registry tokens, kubeconfig, Docker, DB passwords, tokens embedded in `~/.gitconfig`, secrets pasted into shell history, `~/.git-credentials`, `~/.netrc`, `.env` …); reports kind+path only, offers `chmod 600`, prints 1Password migration steps (see below) |
+| **Global gitignore** | Creates `~/.config/git/ignore` with patterns for secrets, credentials, and OS/IDE artifacts. An existing global gitignore (including git's default location with `core.excludesFile` unset) is never overwritten; missing secret patterns are appended |
+| **Write protection** | Flags the hooks directory, hooks, `~/.ssh` and global git config files when other users can write to them, and removes that write access on apply |
 | **Defaults** | `init.defaultBranch=main` |
-| **Forensic readiness** | Extended reflog retention (`gc.reflogExpire=180.days`, `gc.reflogExpireUnreachable=90.days`) |
-| **Commit signing** | SSH-based signing; interactive wizard lets you pick any key from a connected agent (1Password/Bitwarden/gpg) or disk — hardware-backed first — or generate one |
-| **SSH hardening** | `StrictHostKeyChecking=accept-new`, `HashKnownHosts=yes`, `IdentitiesOnly=yes` (guarded against dangling `IdentityFile`/agent lockout), `ForwardAgent=no`, optional `IdentityAgent` for a vault socket, modern algorithm restrictions |
-| **SSH key hygiene** | Audits on-disk and agent-held keys for weak types (DSA, ECDSA, short RSA); flags unencrypted on-disk private keys |
+| **Forensic readiness** | Extended reflog retention (`gc.reflogExpire=180.days`, `gc.reflogExpireUnreachable=90.days`). Trade-off: a secret amended or rebased away also stays recoverable for longer, so rotate it and expire the reflog in that repo |
+| **Commit signing** | SSH-based signing; interactive wizard lets you pick any key from a connected agent (1Password/Bitwarden/gpg) or disk — hardware-backed first — or generate one. Afterwards it tells you to register the key as a **Signing key** on GitHub/GitLab (otherwise commits show "Unverified"). `--reset-signing` can revoke the old key locally via `gpg.ssh.revocationFile` |
+| **SSH hardening** | `StrictHostKeyChecking=accept-new`, `HashKnownHosts=yes`, `IdentitiesOnly=yes` (guarded against dangling `IdentityFile`/agent lockout), `ForwardAgent=no`, `AddKeysToAgent 8h` (file keys leave the agent after a working day), optional `IdentityAgent` for a vault socket that actually holds keys. `PubkeyAcceptedAlgorithms` is no longer set: it only picks algorithms for your own keys, so it offered no downgrade protection |
+| **SSH key hygiene** | Audits on-disk and agent-held keys for weak types (DSA, ECDSA, short RSA) and labels each key as classical or post-quantum hybrid (`mldsa44-ed25519`); flags unencrypted on-disk private keys (FIDO `-sk` handles are recognised as hardware-backed, not plaintext) |
 | **Visibility** | `log.showSignature=true` |
 
 A config backup is saved to `~/.config/git/pre-harden-backup-<timestamp>.txt` before any changes.
@@ -64,7 +68,7 @@ A config backup is saved to `~/.config/git/pre-harden-backup-<timestamp>.txt` be
 The interactive wizard presents **one list of every signing key it can find** and lets you choose:
 
 - **Existing keys** — held in a connected SSH agent (1Password, Bitwarden, gpg-agent, or a forwarded agent) *and* on disk (`~/.ssh/*.pub` plus `IdentityFile`-referenced keys), with **hardware-backed (`-sk`) keys listed first**. Pick one by number.
-- **Generate** — a new software `ed25519` key, or a hardware-backed FIDO2 (`ed25519-sk`/`ecdsa-sk`) key with touch-to-sign. If no hardware-backed key exists, that option is flagged as recommended.
+- **Generate** — a new software `ed25519` key, a hardware-backed FIDO2 (`ed25519-sk`/`ecdsa-sk`) key with touch-to-sign, or, on OpenSSH 10.6+, a post-quantum hybrid `mldsa44-ed25519` key. If no hardware-backed key exists, that option is flagged as recommended. The hybrid key is offered, not recommended: forges and vault agents are still adding support for it.
 
 It then configures `user.signingkey` (a literal `key::ssh-ed25519 …` value for agent keys, so no private key file is needed on disk), `commit.gpgsign`, `tag.gpgsign`, and `tag.forceSignAnnotated`; writes `~/.config/git/allowed_signers` for local verification; and offers a sign/verify round-trip check.
 
@@ -114,8 +118,8 @@ The goal: working signing **and** authentication with **zero plaintext private k
 # Read-only: list plaintext credentials and their migration steps
 ./dev-harden.sh --audit
 
-# Deeper project trees? Raise the .env walk depth (default 2)
-./dev-harden.sh --audit --scan-depth 3
+# Deeper project trees? Raise the .env walk depth (default 4)
+./dev-harden.sh --audit --scan-depth 6
 ```
 
 The advisor tailors each step to whether the 1Password CLI (`op`) is installed:
@@ -148,7 +152,7 @@ Options:
   -y, --yes        Auto-apply all recommended defaults (never deletes anything)
   --reset-signing  Remove signing config (interactive deletion of *_signing keys)
   --migrate        Guided migration of on-disk private keys to a vault SSH agent
-  --scan-depth N   Depth below $HOME for the .env secret-inventory walk (default 2)
+  --scan-depth N   Depth below $HOME for the .env secret-inventory walk (default 4)
   --help, -h       Show help
   --version        Show version
 ```
@@ -159,7 +163,7 @@ Options:
 |------|---------|
 | 0 | All OK, or changes applied successfully |
 | 1 | Error (missing dependencies, etc.) |
-| 2 | Audit found issues (`--audit` mode) |
+| 2 | Audit found security-tier issues (`--audit` mode). Hygiene and preference items are reported but never fail the gate, and nothing `-y` deliberately skips counts as security tier, so `-y` followed by `--audit` passes on a machine without plaintext credentials |
 
 ## Requirements
 
@@ -175,17 +179,19 @@ Optional:
 
 ### What this protects against
 
-- **History rewriting** — `pull.ff=only` and `merge.ff=only` refuse non-fast-forward operations, making force-pushed changes visible
+- **History rewriting** — `pull.ff=only` refuses non-fast-forward pulls, making force-pushed changes visible
 - **Object injection** — `fsckObjects` validates every object transferred, catching corruption or malicious payloads
 - **Protocol downgrade** — blocks plaintext `git://` and dangerous `ext://` protocol
-- **Hook-based RCE** — redirects hook execution away from repo-local `.git/hooks/`
+- **Hook-based RCE** — redirects hook execution away from repo-local `.git/hooks/`; a repository's own hooks run only after you trust that repository (`git config dev-harden.trustLocalHooks true`). This blocks hooks dropped by clone-time file-write bugs. It cannot stop a hostile `.git/config` you unpacked yourself from a tarball, which can set `core.fsmonitor` or a local `core.hooksPath`. Never run git inside a git dir you did not create
+- **Known git CVEs** — flags a git older than its track's security-release minimum (Apple's bundled git included)
 - **Submodule attacks** — disables auto-recursion; submodules must be explicitly initialized
 - **Credential theft** — ensures secure credential storage, warns about plaintext `store`, and runs a Secret Inventory that detects plaintext developer credentials beyond SSH keys (`~/.aws/credentials`, cloud-CLI and registry tokens, kubeconfigs, database passwords, `.env` files), tightens their permissions, and prints 1Password migration steps
 - **Plaintext private keys** — flags unencrypted `~/.ssh` private keys and steers toward vault-backed SSH agents (1Password/Bitwarden) so no plaintext key need live on disk
-- **Secret leakage** — gitleaks pre-commit hook blocks commits containing secrets before they enter git history
+- **Secret leakage** — gitleaks blocks commits containing secrets before they enter git history, and blocks pushes whose commits contain one (the last client-side gate)
 - **Commit impersonation** — SSH signing proves key possession (anyone can fake `user.name`/`user.email`)
-- **Filesystem tricks** — blocks NTFS/HFS+/symlink path manipulation attacks
+- **Filesystem tricks** — NTFS/HFS+ path protections for checkouts onto foreign volumes, and `core.symlinks=false` as a stopgap on a git too old for the CVE-2024-32002 fix
 - **Weak SSH keys** — audits and warns about DSA, ECDSA, and short RSA keys
+- **Recorded SSH sessions decrypted later** — prefers a hybrid post-quantum key exchange, and can refuse classical exchange on request
 
 ### What this does NOT protect against
 
@@ -193,6 +199,22 @@ Optional:
 - Malicious code from an authorized signer
 - Historical unsigned commits (signing is not retroactive)
 - Server-side misconfigurations (see admin recommendations printed by the script)
+- A future forgery of classical signatures: ed25519 and FIDO2 keys are not post-quantum, and no hardware-backed post-quantum SSH key exists yet
+- Recorded HTTPS traffic where the TLS library or the server lacks a hybrid key exchange (git on macOS, and github.com over HTTPS as probed in December 2026)
+
+## Post-quantum readiness
+
+A session recorded today can be decrypted once its classical key exchange is broken, so key exchange is where post-quantum cryptography matters first. dev-harden handles it in three steps:
+
+| Step | Behaviour |
+|---|---|
+| **Prefer** | The audit reads the effective SSH `KexAlgorithms`. If a hybrid exchange (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`) is supported but not first, that is a security-tier finding and apply (including `-y`) puts it first. The classical fallback stays. |
+| **Enforce** | Interactively you can refuse classical key exchange for every host. The prompt defaults to No and `-y` never applies it: in December 2026 Azure DevOps and AWS CodeCommit offered no hybrid exchange, so they need a per-host exception first. |
+| **Report** | A client without any hybrid exchange (OpenSSH before 8.5) is a hygiene finding. Whether git's HTTPS library can do a hybrid exchange is printed as an advisory. |
+
+Signing and authentication keys are a slower migration, because a signature cannot be forged retroactively. The hybrid `mldsa44-ed25519` key type from OpenSSH 10.6 is recognised everywhere and can be generated from the signing wizard. It is not the default: no security key or vault agent holds one yet, and not every forge accepts it. Existing ed25519 and FIDO2 keys stay `[OK]` and are labelled "classical".
+
+OpenSSH's hybrids use ML-KEM-768 and ML-DSA-44, which is below the ML-KEM-1024 and ML-DSA-87 that CNSA 2.0 asks for. dev-harden does not make a machine CNSA 2.0 compliant. The reasoning and the probe results are in [docs/REASONING.md](docs/REASONING.md#post-quantum-readiness).
 
 ## Admin Recommendations
 
@@ -270,7 +292,7 @@ git submodule update --init --recursive
 
 | Test tier | What it covers | Requirements |
 |-----------|---------------|--------------|
-| `test/run.sh` | 272 BATS unit tests — config audit, apply, signing, agent/key detection, secret inventory, migration | `bats-core` submodule |
+| `test/run.sh` | 346 BATS unit tests — config audit, apply, hooks, git version, signing, agent/key detection, secret inventory, migration | `bats-core` submodule |
 | `test/run-interactive.sh` | 5 tmux-driven tests — full accept, identity guard, safety gate, signing generate/skip | `tmux` |
 | `test/guide/doctest.sh` | 22 doctests — every fenced block in the EC2/1Password guide is parsed, linted, or executed against stub `op`/`secretspec`/`aws`/`ssh` with secret-leak assertions ([details](test/guide/README.md)) | `ssh`; optional `shellcheck`, `python3`, `systemd-analyze` |
 | `test/instance/` | 24 checks on a real NitroTPM instance — TPM seal/unseal round-trip, `LoadCredentialEncrypted` delivery, `$CREDENTIALS_DIRECTORY` ramfs/privacy, IMDSv2, Parameter-Store Deny — run over SSM, no inbound ports ([details](test/instance/README.md)) | AWS creds; the box is billable |

@@ -14,6 +14,33 @@ Not every audited item carries the same weight, so each one belongs to one of th
 
 The audit summary reports issue counts per tier. In `--audit` mode, **only security-tier issues produce exit code 2** — hygiene and preference findings are reported but never fail a CI or fleet-compliance check. This keeps the exit code meaningful as a gate: a machine that fails the audit has an actual attack-surface problem, not a branch-naming opinion.
 
+Two rules keep the gate honest:
+
+- **Unset is OK when git's default already is the recommended value.** `transfer.bundleURI`, `submodule.recurse`, `protocol.ext.allow`, `protocol.file.allow` (git >= 2.38.1) and `protocol.version` are pinned on apply, but an unset key is not a finding. Protocols are judged by their *effective* policy (explicit key, then `protocol.allow`, then the built-in default), so `protocol.allow=always` correctly turns an unset `ext` into a finding.
+- **Anything `-y` deliberately refuses to apply is not security tier.** Signing without a configured key, `core.symlinks`, and `IdentitiesOnly` when it would lock out agent-held keys are all reported, but at hygiene tier. A configured-but-broken signing key stays security tier. `-y` followed by `--audit` therefore passes on a machine with no plaintext credentials, and a test enforces that.
+
+Settings are read from the **system and global scopes** with includes followed, because that is what git applies. The global scope is two files, read in order: `~/.config/git/config`, then `~/.gitconfig` (or only `$GIT_CONFIG_GLOBAL`). `git config --global --get` reads just one of them, so each file is read explicitly. Values that could carry secrets are never printed: inline `!` helpers are shown as "inline shell helper", and URL userinfo is redacted. Multi-valued keys (`credential.helper`, `safe.directory`) are evaluated with git's reset rule: an empty value clears everything read before it.
+
+---
+
+## Git Version
+
+**What it checks:** The installed git against every upstream client-side security release since May 2024, using the first patched version on each maintained track:
+
+| Release | Fixes | Patched tracks |
+|---|---|---|
+| 2024-05 | CVE-2024-32002, -32004, -32465: clone-time code execution | 2.39.4, 2.40.2, 2.41.1, 2.42.2, 2.43.4, 2.44.1, 2.45.1 |
+| 2025-01 | CVE-2024-52006, CVE-2024-50349: credentials sent to the wrong host or phished | 2.40.4 … 2.47.2, 2.48.1 |
+| 2025-07 | CVE-2025-48384, -48385: submodule clone code execution, bundle-uri file writes | 2.43.7 … 2.49.1, 2.50.1 |
+
+A track older than the oldest backport has to move to a newer track; a track newer than the newest one shipped after the fix. Vendor builds are judged by the upstream base in `git --version`: Apple Git-154 (2.39.5) fails, and Apple Git-155 (2.50.1, Xcode 26) passes. Apple's own advisory lists CVE-2025-48384 as fixed in Xcode 26. Sources: upstream RelNotes, GHSA-8h77-4q3w-gfgv, GHSA-r5ph-xg7q-xfrp, GHSA-vwqx-4fm8-6qc9. There was no upstream security release between July 2025 and this check's writing (October 2026).
+
+**Distro packages:** Debian, Ubuntu, RHEL and Alpine backport security fixes without changing git's upstream version. Ubuntu 24.04 reports `2.43.0` while its package (`1:2.43.0-1ubuntu7.3`) carries the 2025 fixes. When a package manager (dpkg, rpm, apk, pacman) owns the git binary and the version looks old, the audit names the package and reports it at **hygiene** tier with advice to keep it current, because the version string cannot prove either way. Homebrew, Nix, Apple and self-built git are judged by version at security tier.
+
+**Why security tier:** Every config control here assumes git itself parses repositories correctly. The 2024-05 and 2025-07 bugs ran attacker code during a plain `git clone --recursive`, which no config except `core.symlinks=false` (2024-05 only) could stop. Upgrading git is the single most valuable fix a developer machine can get.
+
+**Maintenance:** Add a row to `GIT_SECURITY_RELEASES` for each new coordinated security release.
+
 ---
 
 ## Identity
@@ -84,7 +111,7 @@ This keeps structural/hash validation intact while tolerating the legacy quirk y
 
 **What could break:** Nothing in practice. Protocol v2 has been supported since Git 2.26 (April 2020) and all major hosting platforms support it. The client falls back gracefully if the server doesn't support v2.
 
-**Why this default:** Strictly better. No known compatibility issues with any major git host.
+**Why this default:** No known compatibility issues with any major git host. Tier: **preference**. v2 is the default since Git 2.26 and brings no client-side security benefit beyond the smaller ref advertisement, so an unset key counts as OK.
 
 ### `protocol.allow = never` (default-deny)
 
@@ -103,6 +130,8 @@ This keeps structural/hash validation intact while tolerating the legacy quirk y
 
 **Why this default:** The blocked protocols have no legitimate use case that can't be served by HTTPS or SSH. The risk/benefit ratio is extreme.
 
+**How the audit judges it:** by the effective policy git would apply. `ext` defaults to `never` and `file` to `user` (since 2.38.1) while `protocol.allow` is unset or `never`, so those keys being unset is fine. Setting `protocol.allow=always` silently re-enables `ext`, and the audit reports it. `GIT_ALLOW_PROTOCOL` replaces all of this at runtime; see Environment Overrides.
+
 ---
 
 ## Filesystem Protection
@@ -115,27 +144,21 @@ This keeps structural/hash validation intact while tolerating the legacy quirk y
 
 **What could break:** Repositories containing filenames that happen to collide with NTFS 8.3 short names (extremely rare outside deliberate attacks).
 
-**Why this default:** Enabled even on Linux because developers may clone repos onto external drives or share via mixed-OS teams.
+**Why this default:** Enabled even on Linux because developers may clone repos onto external drives. Tier: **hygiene**. Both settings only matter when a checkout lands on an NTFS or HFS+ volume, and `protectNTFS` already defaults to true (and `protectHFS` on macOS). Client config cannot protect collaborators on other machines.
 
-### `core.fsmonitor = false`
+### `core.fsmonitor` (no longer pinned)
 
-**What it does:** Disables the filesystem monitor integration (fsmonitor, Watchman). This feature speeds up `git status` in large repos by using OS-level file change notifications.
+**What changed:** Earlier releases set `core.fsmonitor=false`. That protected little: a repository's own `.git/config` overrides the global value, so a planted git dir with a hostile `core.fsmonitor` command still runs it. `core.fsmonitor=true` selects git's built-in daemon, which runs no external command. The audit now accepts unset, `false` and `true`, and only asks you to confirm a value that names an external command (hygiene tier).
 
-**Attack/risk mitigated:** `core.fsmonitor` can point at an arbitrary command, which git then executes. **An important precision about what this setting does and does not protect against:** git config precedence means a *local* (`.git/config`) value overrides the global one — so setting `false` globally does **not** neutralize a repository that carries its own fsmonitor setting. What actually limits that attack is that `.git/config` is not transferred on clone; the realistic delivery vector is an embedded/planted `.git` directory, which is what `safe.bareRepository` and git's ownership checks (CVE-2022-24765 fix) address. The global `false` here is defense-in-depth: it prevents the feature from being silently enabled by tooling or copied configs, and it removes a code-execution-capable knob from the default environment.
-
-**What could break:** Performance of `git status` in very large repositories (100k+ files) where fsmonitor provides significant speedups. Developers working on such repos can override this per-repo.
-
-**Why this default:** Most repositories are not large enough to notice the difference. The attack surface is not worth the performance gain for typical use — but be aware it is a hardening layer, not the primary defense.
-
-### `core.symlinks = false` (interactive-only, skipped in `-y` mode)
+### `core.symlinks = false` (only while git is unpatched)
 
 **What it does:** Tells git to not create symbolic links in the working tree. Instead, symlinks are stored as plain text files containing the link target path.
 
-**Attack/risk mitigated:** CVE-2024-32002 — repositories with crafted submodules could trick git into writing files outside the repository via symlink following during clone, achieving remote code execution on Windows and macOS.
+**Attack/risk mitigated:** CVE-2024-32002, clone-time code execution via symlinked submodules on case-insensitive filesystems. The bug is fixed in the May 2024 security release (2.45.1 and backports).
 
-**What could break:** Any project that relies on symlinks: Node.js monorepos (`node_modules/.bin/`), shared configuration files, many build systems. This is the most likely setting to cause real workflow breakage.
+**What could break:** Any project that relies on symlinks: Nix and devenv profiles, Node.js monorepos, shared configuration files, many build systems. On a Nix machine it breaks nearly every checkout.
 
-**Why this default:** **Not applied in `-y` mode** specifically because of breakage risk. In interactive mode, the user is asked with a clear warning. We already mitigate the primary CVE via `submodule.recurse = false`, so this is defense-in-depth, not the only protection.
+**Why this default:** On a patched git it buys nothing, so it is neither offered nor audited as a gap there. It is only offered while git predates the fix, interactively, defaulting to **No**, and never in `-y` mode. The real fix is upgrading git, which the Git Version check reports at security tier.
 
 ---
 
@@ -145,13 +168,23 @@ This keeps structural/hash validation intact while tolerating the legacy quirk y
 
 **What it does:** Redirects git hook execution from each repository's `.git/hooks/` directory to a centralized, user-controlled directory.
 
-**Attack/risk mitigated:** Malicious repositories can include hooks (e.g., `pre-commit`, `post-checkout`) that execute on clone, commit, or checkout. By redirecting to a user-managed directory, repo-local hooks are ignored unless explicitly dispatched.
+**Attack/risk mitigated:** Several clone-time bugs (CVE-2024-32002, CVE-2025-48384) work by writing an executable file into a git dir's `hooks/` directory, which git then runs during the same clone. With the hooks path redirected, git never looks there.
 
-**How repo-local hooks keep working:** Redirecting hooks would otherwise *silently* disable every repo-local hook of every type — including security hooks teams installed deliberately (husky, lefthook, the `pre-commit` framework). To prevent that, the script installs **dispatch stubs** for all client-side hook types in the global hooks directory. Each stub forwards to the repository's own `.git/hooks/<name>` when present and executable. The `pre-commit` stub additionally runs the gitleaks secret scan first. The result: you get centralized control plus a visible choke point, without breaking per-repo workflows. (Repos that set `core.hooksPath` in their local config — husky v9 does — override the global value entirely and are unaffected.)
+**Trust-gated dispatch:** Redirecting hooks would otherwise silently disable every repo-local hook, including lint and security hooks teams install deliberately (lefthook, the `pre-commit` framework). The script therefore installs dispatch stubs for all client-side hook types. A stub forwards to the repository's own hook **only when that repository opted in**:
 
-**What could break:** Hooks installed into `.git/hooks/` still run, but now *after* the global stub's own logic (for `pre-commit`: after the secret scan). Tools that verify their hook is "installed" by checking the effective `core.hooksPath` may complain.
+```bash
+git config dev-harden.trustLocalHooks true    # inside a repository you trust
+```
 
-**Why this default:** The attack is trivial to execute and devastating (arbitrary code execution). With dispatch stubs the usual breakage objection no longer applies.
+The key is read from the repository's *local* config only (`git config --local`), which clone never transfers, so a freshly cloned repository can never trust itself, and setting the key globally trusts nothing. Untrusted repositories with an executable hook print a one-line notice naming the hook and the opt-in command. Releases before 1.1 forwarded unconditionally, which re-enabled exactly the planted-hook execution the redirect exists to block. The audit flags those old stubs at security tier, and apply upgrades every stub this script installed (it recognises both the `dev-harden.sh` and old `git-harden.sh` markers) while never touching user-managed hooks.
+
+Stubs locate hooks with `git rev-parse --git-common-dir`. Linked worktrees share the main repository's hooks, which live in the common dir, not the per-worktree git dir. (Repos that set `core.hooksPath` locally, as husky v9 does, override the global value entirely and are unaffected.)
+
+**Limits:** A hostile `.git/config` that you unpack yourself (a tarball or zip containing a `.git` directory) can still set `core.fsmonitor`, a local `core.hooksPath`, or the trust key itself. No global setting can win against local config. That case is handled by not running git inside git dirs you did not create, and by git's ownership check for directories owned by other users.
+
+**What could break:** Repo-local hooks no longer run until you trust the repository, once per clone. Tools that verify their hook is "installed" by checking the effective `core.hooksPath` may complain.
+
+**Why this default:** The attack is trivial to execute and devastating (arbitrary code execution). One opt-in command per trusted repository is a small price.
 
 ---
 
@@ -167,7 +200,15 @@ This keeps structural/hash validation intact while tolerating the legacy quirk y
 
 **Fail-open by design, but loudly:** If gitleaks is not installed, the hook does not block commits — but it prints a clearly visible "secret scan SKIPPED" warning on every commit instead of silently doing nothing. Failing *closed* (blocking all commits until gitleaks is installed) was considered and rejected: it punishes machines the user doesn't fully control and trains people to delete the hook. A loud warning preserves the signal without the lockout.
 
-**Why this default:** Both research reports rank pre-commit secret scanning as the #1 workstation-level defense. The `SKIP_GITLEAKS` bypass avoids the need for `--no-verify` which skips ALL hooks. After scanning, the hook dispatches to the repository's own `pre-commit` hook (see Hook Control above).
+**Why this default:** Both research reports rank pre-commit secret scanning as the #1 workstation-level defense. The `SKIP_GITLEAKS` bypass avoids the need for `--no-verify` which skips ALL hooks. After scanning, the hook dispatches to the repository's own `pre-commit` hook if that repository is trusted (see Hook Control above).
+
+### Gitleaks pre-push hook
+
+**What it does:** Runs gitleaks over every commit being pushed: `<remote sha>..<local sha>` for an updated branch, and, for a new branch or an unfetched remote tip, every commit the **target** remote is not known to have (`<local sha> --not --remotes=<that remote>`). Only the target's tracking refs are excluded: a commit already pushed to a private fork is still new to the public remote and gets scanned. A push to a bare URL has no tracking refs, so the whole branch is scanned. Branch deletions are skipped. The push is refused if gitleaks reports a finding. The hook buffers git's stdin so a trusted repository's own `pre-push` hook still receives the ref list.
+
+**Attack/risk mitigated:** The pre-commit hook never sees commits made with `--no-verify`, from an IDE that bypasses hooks, by `--amend`, or by rebases and cherry-picks. Push is the last client-side moment before a secret leaves the machine, and scanning the full pushed range catches all of those.
+
+**What could break:** Pushes of large new branches take longer. False positives are bypassed per push with `SKIP_GITLEAKS=1 git push`. Like pre-commit, it fails open (with a loud warning) when gitleaks is missing.
 
 ---
 
@@ -205,17 +246,21 @@ This keeps structural/hash validation intact while tolerating the legacy quirk y
 
 ---
 
-## Pull/Merge Hardening
+## Pull Hardening
 
-### `pull.ff = only` / `merge.ff = only`
+### `pull.ff = only`
 
-**What it does:** Refuses non-fast-forward merges and pulls. If the remote branch has diverged, git will error instead of creating a merge commit or silently rebasing.
+**What it does:** Refuses non-fast-forward pulls. If the remote branch has diverged, git will error instead of creating a merge commit or silently rebasing.
 
 **Attack/risk mitigated:** Force-pushed branches (rewritten history) are surfaced as errors rather than silently merged. This makes history rewriting attacks visible — the developer must explicitly decide how to handle the divergence.
 
-**What could break:** Workflows that routinely use merge commits will need to switch to `git pull --rebase` or `git merge --no-ff` explicitly. Some teams prefer merge commits for feature branch integration.
+**What could break:** `git pull` on a diverged branch needs an explicit `--rebase` or `--no-ff`.
 
-**Why this default:** Silent non-fast-forward merges hide potentially dangerous history rewrites. Making divergence explicit is strictly safer. Teams that want merge commits can override per-repo.
+**Why this default:** Silent non-fast-forward pulls hide potentially dangerous history rewrites.
+
+### `merge.ff = only` (removed)
+
+Earlier releases also set `merge.ff=only`. No force-push scenario involves a local merge (pulls are already covered), and the setting breaks every ordinary feature-branch merge. It is no longer applied. The audit mentions a leftover value without counting it, with the command to remove it.
 
 ---
 
@@ -255,6 +300,8 @@ This keeps structural/hash validation intact while tolerating the legacy quirk y
 
 **What could break:** Nothing. Credential helpers are transparent to git operations. The only friction is initial keychain authentication on first use.
 
+**Every scope counts:** git runs every configured helper in order: the system file, then the global one, plus `credential.<url>.helper` entries for matching hosts. A `store` in the system gitconfig keeps writing plaintext even if `~/.gitconfig` names a keychain. The audit therefore lists every effective helper with its scope. When the plaintext store comes from the system file, apply writes an empty `credential.helper` entry at the top of the global list (git's reset rule), then the user's other non-plaintext global helpers, then the keychain helper. No root access is needed.
+
 **Why this default:** Plaintext credential storage is the #1 workstation-level credential theft vector according to both research reports.
 
 ---
@@ -278,6 +325,8 @@ This keeps structural/hash validation intact while tolerating the legacy quirk y
 ### `core.excludesFile = ~/.config/git/ignore`
 
 **What it does:** Creates a global gitignore with patterns for common secret files (`.env`, `*.pem`, `*.key`, `credentials.json`), Terraform state (`*.tfstate`), and OS/IDE artifacts.
+
+**Existing files are never overwritten.** The file git reads is `core.excludesFile`, or `$XDG_CONFIG_HOME/git/ignore` when that key is unset, so a populated default file with the key unset is a working gitignore and the audit accepts it. When the file exists but lacks the secret patterns, apply appends that block and leaves everything else as it was. A file that is not writable (a dotfile manager's symlink into a read-only store) is reported instead.
 
 **Attack/risk mitigated:** Accidental commits of secrets and credentials. No amount of scanning catches what was never tracked in the first place.
 
@@ -310,6 +359,8 @@ This keeps structural/hash validation intact while tolerating the legacy quirk y
 **Attack/risk mitigated:** In a post-compromise investigation, the reflog is the primary tool for reconstructing what happened. Extended retention gives incident responders more time to discover and investigate force-push attacks, unauthorized commits, and branch manipulation.
 
 **What could break:** Slightly more disk usage from retained reflog entries. The impact is negligible — reflogs are small text records.
+
+**Trade-off:** Longer retention also doubles how long a secret survives on disk after it was amended or rebased away: the old commit stays reachable from the reflog for 90 days instead of 30. A leaked secret must be rotated anyway. After removing one, expire it explicitly in that repository with `git reflog expire --expire-unreachable=now --all && git gc --prune=now`. The apply prompt says so.
 
 **Why this default:** The Claude research report specifically recommends this for forensic readiness. The disk cost is trivial compared to the investigative value.
 
@@ -345,7 +396,9 @@ Scripts you control should use `git log --no-show-signature` or `git -c log.show
 
 **Why SSH over GPG:** SSH keys are already managed by every developer. GPG requires a separate keyring, key server interaction, and has a notoriously steep learning curve. SSH signing (available since Git 2.34) provides equivalent cryptographic guarantees with dramatically less operational friction.
 
-**Trade-off:** GPG has native support for key expiration and revocation. SSH signing on GitHub lacks automatic expiration — a compromised SSH key's signatures remain "Verified" even after the key is removed from the account. For high-security environments, GPG may be preferable despite the friction.
+**Trade-off:** SSH signing keys have no built-in expiry. Revocation exists in two places. Locally, git honours `gpg.ssh.revocationFile` (an OpenSSH KRL or a plain list of revoked public keys), so `git verify-commit` and `git log --show-signature` reject signatures by a revoked key. `--reset-signing` offers to add the retired key to `~/.config/git/revoked_signers` and set that option (interactive only, default No). On the forge, delete the key from the account's signing keys. Forges differ in whether old signatures then flip from "Verified".
+
+**Forge registration:** A signature only shows as "Verified" when the public key is registered as a *signing* key: GitHub → Settings → SSH and GPG keys → New SSH key → Key type **Signing Key**; GitLab → Preferences → SSH Keys → Usage type **Signing** (or Authentication & Signing). An authentication-only entry does not count. The wizard prints these steps and the key after enabling signing.
 
 ### `commit.gpgsign = true` / `tag.gpgsign = true` / `tag.forceSignAnnotated = true`
 
@@ -393,26 +446,21 @@ Scripts you control should use `git log --no-show-signature` or `git -c log.show
 
 **What could break:** Connections that rely on ssh-agent offering the right key automatically will need explicit `IdentityFile` entries in `~/.ssh/config`. This is good practice regardless.
 
-### `AddKeysToAgent = yes`
+### `AddKeysToAgent = 8h`
 
-**What it does:** Automatically adds keys to the SSH agent after first use, so the passphrase is only entered once per session.
+**What it does:** Automatically adds file-based keys to the SSH agent on first use, so the passphrase is entered once, and removes them again after eight hours.
 
-**Why this default:** Reduces friction for passphrase-protected keys. Without this, developers either skip passphrases entirely (worse security) or get frustrated re-entering them (leads to workarounds).
+**Why this default:** Reduces friction for passphrase-protected keys; without it developers either skip passphrases or work around them. With plain `yes` a key stays in the agent until the agent exits, often for weeks on a laptop. The lifetime bounds that window to a working day. `confirm` would bound use even better but needs an `ssh-askpass` program, which macOS does not ship, so every signature would fail there. The audit accepts any bounded value (`confirm`, `no`, or another interval) and flags `yes` and `ask`: `ask` only confirms adding the key, which then stays in the agent like `yes`. OpenSSH older than 8.2 does not know the interval form, so it keeps `yes`. Vault agents (1Password, Bitwarden) manage their own approval and are unaffected.
 
-### `PubkeyAcceptedAlgorithms = ssh-ed25519,sk-ssh-ed25519@openssh.com,...`
+### `PubkeyAcceptedAlgorithms` (removed)
 
-**What it does:** Restricts which public key algorithms the SSH client will offer and accept. Limited to ed25519, ed25519-sk (FIDO2), and ECDSA NIST P-256 variants (including sk).
+Earlier releases restricted `PubkeyAcceptedAlgorithms` to ed25519 and ECDSA. That directive only selects which signature algorithms the client uses for **its own** keys. A server cannot downgrade a client that holds only ed25519 keys, so it offered no protection. Its only effect was locking out RSA key holders, which is why two guards had to be built around it. It also allowed ECDSA while the key hygiene audit warns about ECDSA. It is no longer applied. An existing line is left in place and mentioned in the audit. A crypto policy belongs in `HostKeyAlgorithms` and `KexAlgorithms`, which bind the server side; [Post-Quantum Readiness](#post-quantum-readiness) covers the `KexAlgorithms` one dev-harden now applies.
 
-**Attack/risk mitigated:** Prevents negotiation down to weak algorithms (DSA, RSA with SHA-1). Forces modern cryptography.
+### `IdentityAgent` (vault socket)
 
-**What could break:** Connections to legacy servers that only support RSA. These servers should be upgraded; RSA-SHA1 is deprecated by OpenSSH since version 8.7.
+Values containing whitespace are written double-quoted. The 1Password socket on macOS lives under `~/Library/Group Containers/…`, and ssh rejects the whole config file on an unquoted path with a space. An existing `IdentityAgent "~/…"` is compared with `~` expanded, so it equals the same socket spelled out in full.
 
-**Guards the script applies before setting this:**
-
-1. **Key inventory.** If the only available keys (on disk *or* loaded in the SSH agent) are RSA/DSA, applying this directive would lock the user out of every server those keys authenticate to. The script warns, requires an explicit default-No confirmation, and skips entirely in `-y` mode.
-2. **OpenSSH version.** The option is spelled `PubkeyAcceptedAlgorithms` from OpenSSH 8.5 and `PubkeyAcceptedKeyTypes` before that — and an unknown option in `~/.ssh/config` makes *every* ssh invocation fail with "Bad configuration option". The script detects the client version and writes the correct spelling, or skips the directive when the client is too old or not OpenSSH.
-
-**Why these algorithms:** Ed25519 is the recommended default (fast, small keys, no parameter pitfalls). ECDSA P-256 is included because some FIDO2 hardware keys only support it. RSA is excluded because accepting it creates a fallback path to weaker cryptography.
+`-y` only writes a global `IdentityAgent` when the detected vault agent actually holds at least one key. Pointing every ssh connection at an empty agent would break key authentication everywhere. Interactively, an empty agent is still offered, with a warning and a default of No.
 
 ---
 
@@ -420,9 +468,55 @@ Scripts you control should use `git log --no-show-signature` or `git -c log.show
 
 ### Weak key detection (DSA, ECDSA, short RSA)
 
-**What it does:** Scans `~/.ssh/*.pub` and keys referenced in `~/.ssh/config` for deprecated or weak key types.
+**What it does:** Scans `~/.ssh/*.pub` and keys referenced in `~/.ssh/config` for deprecated or weak key types, and labels every key as classical or post-quantum hybrid. ed25519 and security-key types stay OK; see [Post-Quantum Readiness](#post-quantum-readiness) for why.
 
 **Why audit-only:** Key migration requires generating new keys, updating authorized_keys on all servers, and reconfiguring services. This is too impactful to automate.
+
+**Why hygiene tier:** no setting can change a key, so `-y` cannot fix these findings and they must not fail the `--audit` gate. The section pins its own tier for that reason.
+
+### FIDO security-key handles
+
+The unencrypted-key probe derives the public key with an empty passphrase. That also succeeds for `sk-ssh-ed25519` and `sk-ecdsa` key files, but those files are only handles: the private key never leaves the hardware token, and a handle cannot be imported into a vault. The audit recognises them by their derived key type and reports them as OK.
+
+---
+
+## Post-Quantum Readiness
+
+In December 2026 the NSA told owners of national security systems to accelerate the move to post-quantum cryptography, after frontier AI companies disclosed discoveries affecting some cryptography in use. No algorithm was named and no deadline changed. dev-harden treats that as a reason to check what a developer workstation can already do, in the order the risk arrives.
+
+### Key exchange comes first
+
+A session recorded today can be decrypted once its key exchange is broken, so confidentiality is the part with a deadline in the past. Signatures have no such problem: nobody can forge one retroactively.
+
+**What the audit checks:** the *effective* `KexAlgorithms` of the client, read with `ssh -G` for a host name that only global blocks match. Reading the effective value catches a client too old to offer a hybrid exchange, a `KexAlgorithms` line an older hardening guide pinned to classical algorithms, and a line that lists a classical exchange first. A global `WarnWeakCrypto no` is reported, and host blocks that pin a classical exchange are listed for information.
+
+**Tiers:** a client that supports a hybrid exchange but does not prefer it is security tier, because one line fixes it and `-y` writes that line. A client with no hybrid exchange at all (OpenSSH before 8.5) is hygiene: only an upgrade helps, and a gate that can never pass on RHEL 8 or Debian 11 would gate nothing.
+
+**What apply writes:** with no global `KexAlgorithms` line it writes `KexAlgorithms ^<hybrid exchanges>`. The `^` form prepends to ssh's default set and keeps following it across upgrades. That matters on OpenSSH 8.5 to 8.9, where `sntrup761x25519-sha512@openssh.com` exists but is not offered by default. An explicit list the user wrote is kept, in order, behind the hybrid exchanges. Either way the classical fallback stays, so no server stops working. If ssh still prefers a classical exchange afterwards, the value comes from an included or system-wide file and the script says so.
+
+**Why post-quantum-only is opt-in:** listing only hybrid exchanges makes ssh fail instead of falling back, which is the stronger setting and a lockout. Probed on 2026-12-11, Azure DevOps and AWS CodeCommit offered finite-field Diffie-Hellman only; GitHub, GitLab, Bitbucket, Codeberg and sourcehut offered `mlkem768x25519-sha256`. The prompt defaults to No, `-y` never applies it, and it prints the per-host exception block to place above the global line.
+
+**Which config is read:** ssh takes the home directory from the account database, not from `$HOME`. When the two agree, `ssh -G` is run plain and sees the user config, included files and the system-wide config. When they differ (containers, `sudo -E`, the test sandbox), the config this script manages is named with `-F`, which leaves the system-wide file out.
+
+### git over HTTPS
+
+git has no setting for TLS key-exchange groups, so this is an advisory line and never a finding. The script finds the libcurl that `git-remote-https` is linked against and asks the curl built on that same library for its TLS backend. The curl on `PATH` is often a different build. OpenSSL offers the hybrid group `X25519MLKEM768` by default from 3.5. On macOS 27 both Apple's git and Homebrew's git link `/usr/lib/libcurl`, which uses LibreSSL 3.3.6 and cannot negotiate it: a handshake against a server that accepts only the hybrid group fails. Other libraries are reported as undetermined rather than guessed from a version table.
+
+Capability is half the answer. On 2026-12-11 github.com negotiated X25519 over HTTPS even with a client that offered the hybrid group first, while its SSH endpoint negotiated `mlkem768x25519-sha256`. For GitHub the post-quantum transport is SSH.
+
+### Signing and authentication keys
+
+`ssh-mldsa44-ed25519` (ML-DSA-44 combined with Ed25519, enabled in OpenSSH 10.6) is recognised everywhere a key type is matched: the hygiene audit, the signing pickers, `allowed_signers` and `--reset-signing`. Only the final name counts. OpenSSH 10.4 and 10.5 carried an experimental variant under an `@openssh.com` suffix, and 10.6 does not read those keys.
+
+**Why ed25519 and security keys stay `[OK]`:** they hold against today's attackers. The audit labels them "classical, not post-quantum" so the inventory shows what is left to move, and RSA, DSA and ECDSA holders are pointed at the hybrid type where the client has it.
+
+**Why the hybrid key is offered and not recommended:** key theft is the realistic threat to a signing key today, and a hardware-backed or vault-held key answers it. In December 2026 no security key could hold a post-quantum SSH key (OpenSSH has no `-sk` variant), 1Password's agent did not serve one, and GitHub reportedly rejected the key on upload. A hybrid key therefore means a key file on disk and commits that show as unverified on some forges. The wizard offers it as option `p` on OpenSSH 10.6+ and says so; a hardware-backed key remains the recommendation. A hybrid signature is about 5 KB per commit, against about 300 bytes for ed25519.
+
+On macOS the same `PATH` problem as with security keys applies: Apple's `ssh-keygen` (OpenSSH 10.3 on macOS 27) cannot read the key, so `gpg.ssh.program` is pinned to the `ssh-keygen` that can.
+
+### What this is not
+
+OpenSSH's hybrids use ML-KEM-768 and ML-DSA-44. CNSA 2.0 asks for ML-KEM-1024 and ML-DSA-87, so nothing here makes a workstation CNSA 2.0 compliant, and the output never says so. Host keys are left alone: forging one needs a real-time break, and in December 2026 only Codeberg offered a post-quantum host key. git's SHA-1 object IDs are a separate matter. They are not a quantum problem, and they are not something a client-side setting changes for an existing repository.
 
 ---
 
@@ -495,7 +589,7 @@ The dividing line is reversibility and blast radius. `chmod 600` is reversible a
 
 So the walk is **bounded and explicit**:
 
-- **`--scan-depth N` (default 2)** means: scan files whose parent directory is at most N directory hops below `$HOME`. Default 2 covers `~/projects/<repo>/.env`; deeper layouts opt in with a larger depth. The cap is *visible* — an `[INFO]` line names the depth and the skipped directories, honoring the "no silent caps" principle.
+- **`--scan-depth N` (default 4)** means: scan files whose parent directory is at most N directory hops below `$HOME`. Default 4 covers layouts like `~/src/<org>/<group>/<repo>/.env`; the old default of 2 missed common nested project trees. On a developer home with tens of thousands of directories the depth-4 walk takes a few seconds. The cap is *visible* — an `[INFO]` line names the depth and the skipped directories, honoring the "no silent caps" principle.
 - **A fixed prune allowlist** (`node_modules`, `.git`, `vendor`, `.cache`, `.cargo`, `.rustup`, `.npm`, `Library`, `.Trash`, `.terraform`, `pkg`) is `-prune`d before the file-match branch. This is a fixed list, not a "skip any dot-dir" heuristic — the heuristic was rejected as both ambiguous and in conflict with discovering GCP service-account JSON, which can legitimately sit under a config dir.
 - **A single `find` invocation**, NUL-delimited (`-print0` consumed by `read -r -d ''`) so filenames with spaces/tabs/newlines are safe, with symlinks never followed (`-type f`, no `-L`). The performance target — under 3 seconds on a 200k-file home dir dominated by pruned trees — is guaranteed by `maxdepth` + the prune list, not by opportunistically scanning fewer files.
 
@@ -510,6 +604,70 @@ Scanning a file for a secret is itself a sensitive act, so every content detecti
 **The honest floor:** both `rg` and `grep` read input a line at a time, so the *line* containing a secret transiently exists inside the **scanner's** process buffer for the duration of one match — `-m1` stops at the first matching *line*, not the first byte. This is the minimum achievable with line-oriented tooling. The guarantee the feature makes is precisely scoped: **the bash process never captures, stores, or emits the value**, and no detection pattern deliberately consumes past the first value byte. It does *not* claim a bounded number of bytes is read from the file — claiming otherwise would be dishonest. (One registry entry, URL-embedded credentials in `pip.conf`, must span `:`…`@` across the password by necessity; it is the documented exception, still never captured or printed.)
 
 There is also one ambient-state hazard worth recording: the audit-tier global is *sticky*. Because the inventory runs after other sections (which leave the tier at `security`), every finding sets its own tier immediately before emitting — a forgotten `set_tier hygiene` would silently push `.env`/gradle noise into the security count and fail `--audit`. Noisy detectors (`.env`, `gradle.properties`, the secret-shaped-assignment heuristic) live in **hygiene**/**info** and never gate the audit exit code, so `--audit` flags real exposure without drowning in false positives.
+
+---
+
+### CLI login stores, git config tokens and shell history
+
+Several cloud and deploy CLIs keep login tokens in plaintext files by default. Paths and markers below come from each tool's own source code. Each check needs a **non-empty** credential value, because logout usually leaves the key with an empty value.
+
+| Store | Path (env override) | Tier |
+|---|---|---|
+| gcloud | `credentials.db` (refresh tokens, keys), `access_tokens.db` (short-lived) in `$CLOUDSDK_CONFIG` or `~/.config/gcloud`. Plaintext SQLite; only a row count is queried | security / hygiene |
+| AWS | static keys in `~/.aws/config` profiles (`$AWS_CONFIG_FILE`), besides `credentials` | security |
+| Azure CLI | `msal_token_cache.json`, `service_principal_entries.json`, legacy `accessTokens.json` in `$AZURE_CONFIG_DIR` or `~/.azure` (plaintext on macOS and Linux) | security |
+| Vault | `~/.vault-token` | security |
+| rclone | `rclone.conf` unless rclone config encryption is on; obscured passwords are reversible | security |
+| wrangler | `.wrangler/config/*.toml` (legacy `~/.wrangler` wins; macOS `~/Library/Preferences`) | security |
+| Netlify, Vercel, Fly.io | `netlify/config.json`, `com.vercel.cli/auth.json`, `~/.fly/config.yml` | security |
+
+The global git config is scanned for a password embedded in a URL (`url.*.insteadOf` rewrites), an `Authorization` `http.extraHeader`, and literal secrets echoed by an inline `!` credential helper. The backup code already treated the file as sensitive; now the audit does too. Shell history files (bash, zsh including macOS per-session histories, fish) are scanned for well-known token shapes and secret assignments at hygiene tier, because pasted secrets live there indefinitely.
+
+The advisor's "store it in 1Password" example now pipes an item template into `op item create -` from the bash builtin `printf`, after `read -rs SECRET`. The secret never appears in a process argument list or in shell history, unlike an `credential=…` assignment argument.
+
+---
+
+## Security-Key Signing on macOS
+
+git signs by running `gpg.ssh.program`, or the first `ssh-keygen` on `PATH` when that is unset. Apple's `/usr/bin/ssh-keygen` ships an `ssh-sk-helper` built without libfido2, so it fails on an `sk-*` key with "No FIDO SecurityKeyProvider specified". A terminal with Homebrew first on `PATH` hides this; a GUI client or IDE gets Apple's binary and every signed commit fails there.
+
+When signing is enabled with a file-based security key on macOS and `gpg.ssh.program` is unset, the script sets it to Homebrew's `ssh-keygen` (detected by the libexec helper beside it, never by running it). A program the user already chose, such as 1Password's `op-ssh-sign`, is kept. The audit reports the unset case at hygiene tier: signing does work in one context, and apply fixes it. Agent-held keys are not affected, because the agent performs the FIDO operation.
+
+---
+
+## SSH Config Scope
+
+ssh uses the first value it obtains for a directive, so the script has to know which blocks apply to every host. One parser decides that for the audit, the append path and the rewrite path: a block is global when it is `Host` with a `*` pattern and no negated pattern, or `Match all`. Trailing comments (`Host * # defaults`), trailing whitespace and quoted patterns (`Host "*"`) are accepted, as ssh accepts them. Before this was unified, a commented `Host *` block was treated as host-specific: its `ForwardAgent yes` was reported as unset, and apply appended a second `Host *` block that ssh never reached.
+
+---
+
+## Write Protection
+
+**What it checks:** whether anyone but the owner can write to the global hooks directory, a hook in it, `~/.ssh`, `~/.ssh/config`, or a global git config file. Group write is ignored when the owning group is the user's private group (umask 002 is the default on Fedora and Debian-family systems).
+
+**Why security tier:** write access to any of these is code execution as the user on the next git or ssh command. `-y` removes the group/other write bit, so the finding never outlives an apply. Symlinks and files owned by someone else are reported and left alone.
+
+Private keys get the ordinary permission check (group/other *readable*, hygiene tier, fixed with `chmod 600`): ssh refuses to use such a key, but the file stays readable to other users.
+
+---
+
+## Symlinked Credential Files
+
+Fixed-path entries of the secret inventory, the global git config files and shell rc files are read **through** a symlink. Dotfile managers (Home Manager, GNU Stow, chezmoi) symlink exactly these paths, and the tool that owns each file reads through the link too. Reporting a link without looking at it flagged every clean symlinked `~/.gitconfig` as "embedded credentials" and failed `--audit` permanently. The permission check judges a link by its target's mode and never queues it for `chmod`. The bounded `$HOME` walk still refuses to follow links, which is what keeps it inside `$HOME`.
+
+---
+
+## Environment Overrides
+
+**What it checks:** `GIT_SSL_NO_VERIFY` (any value disables TLS verification), `GIT_ALLOW_PROTOCOL` (replaces every `protocol.*.allow` policy; flagged when it lists anything other than `https` and `ssh`, because a listed protocol becomes `always` and `file` there re-enables file-based submodule clones), `GIT_SSH_COMMAND` when its command line switches off host key verification (`StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null`), and injected config via `GIT_CONFIG_PARAMETERS` or `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`. Injected config is flagged when it touches a key this script manages (signing keys included: an injected `commit.gpgsign=false` undoes signing), by key name only; values are never printed because they can carry tokens. The live environment is checked, and so are the shell startup files that would export these variables (bash, zsh, fish), with commented lines skipped.
+
+**Why:** These variables outrank every config file, so they defeat the hardened settings silently. `GIT_SSL_NO_VERIFY` exported from a rc file is security tier; other persisted overrides are hygiene, because some (an `https:ssh` allowlist) are themselves hardening. `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_NOSYSTEM` are reported as information so it is clear which files were audited.
+
+---
+
+## Not adopted: pinned host keys
+
+Pinning the published host keys of github.com and gitlab.com would remove trust-on-first-use for the two hosts where it is avoidable. It needs a maintained key list. GitHub rotated its RSA host key in March 2023, and a stale pinned key turns into a hard failure, or into users trained to delete `known_hosts` entries. dev-harden leaves this to `ssh-keyscan` plus out-of-band fingerprint checks against each forge's documentation.
 
 ---
 

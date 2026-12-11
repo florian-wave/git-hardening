@@ -17,6 +17,15 @@ setup() {
     TEST_HOME="$(mktemp -d)"
     export HOME="$TEST_HOME"
     export GIT_CONFIG_GLOBAL="${TEST_HOME}/.gitconfig"
+    # The audit reads the system scope too: point it at an (empty) sandbox
+    # file so the host's /etc/gitconfig or Homebrew gitconfig cannot leak in.
+    export GIT_CONFIG_SYSTEM="${TEST_HOME}/system-gitconfig"
+    : > "$GIT_CONFIG_SYSTEM"
+    # Host overrides and relocations the audit would otherwise pick up.
+    unset GIT_CONFIG_NOSYSTEM GIT_SSL_NO_VERIFY GIT_ALLOW_PROTOCOL \
+          GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT XDG_CONFIG_HOME XDG_DATA_HOME \
+          CLOUDSDK_CONFIG AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE \
+          AZURE_CONFIG_DIR RCLONE_CONFIG FLY_CONFIG_DIR
 
     # Isolate from any ambient SSH agent on the test host: agent detection
     # reads these, and a real agent's keys would otherwise leak into the
@@ -452,11 +461,12 @@ SSHEOF
     [ "$(git config --global protocol.ext.allow)" = "never" ]
     [ "$(git config --global core.protectNTFS)" = "true" ]
     [ "$(git config --global core.protectHFS)" = "true" ]
-    [ "$(git config --global core.fsmonitor)" = "false" ]
     [ "$(git config --global safe.bareRepository)" = "explicit" ]
     [ "$(git config --global submodule.recurse)" = "false" ]
     [ "$(git config --global pull.ff)" = "only" ]
-    [ "$(git config --global merge.ff)" = "only" ]
+    # Pruned in v1.1: neither protects against an attack.
+    [ -z "$(git config --global core.fsmonitor || true)" ]
+    [ -z "$(git config --global merge.ff || true)" ]
     [ "$(git config --global http.sslVerify)" = "true" ]
     [ "$(git config --global log.showSignature)" = "true" ]
     [ "$(git config --global credential.helper)" = "osxkeychain" ]
@@ -556,7 +566,8 @@ SSHEOF
     # Verify updated
     grep -q "StrictHostKeyChecking accept-new" "${TEST_HOME}/.ssh/config"
     # Old value should be gone
-    ! grep -q "StrictHostKeyChecking yes" "${TEST_HOME}/.ssh/config"
+    run grep -q "StrictHostKeyChecking yes" "${TEST_HOME}/.ssh/config"
+    assert_failure
     # Other directives should be preserved
     grep -q "HashKnownHosts no" "${TEST_HOME}/.ssh/config"
 }
@@ -998,7 +1009,7 @@ SSHEOF
 @test "audit reports MISS when no pre-commit hook exists" {
     source_functions
 
-    run audit_precommit_hook
+    run audit_global_hooks
     assert_output --partial "No pre-commit hook"
 }
 
@@ -1012,7 +1023,7 @@ gitleaks protect --staged
 EOF
     chmod +x "${HOME}/.config/git/hooks/pre-commit"
 
-    run audit_precommit_hook
+    run audit_global_hooks
     assert_output --partial "[OK]"
     assert_output --partial "gitleaks"
 }
@@ -1024,7 +1035,7 @@ EOF
     printf '#!/usr/bin/env bash\necho custom hook\n' > "${HOME}/.config/git/hooks/pre-commit"
     chmod +x "${HOME}/.config/git/hooks/pre-commit"
 
-    run audit_precommit_hook
+    run audit_global_hooks
     assert_output --partial "does not reference gitleaks"
 }
 
@@ -1177,8 +1188,7 @@ EOF
     ssh-keygen -t rsa -b 2048 -f "${HOME}/.ssh/test_rsa" -N "" -q
     run audit_ssh_key_hygiene
     assert_output --partial "[WARN]"
-    assert_output --partial "RSA"
-    assert_output --partial "migrating to ed25519"
+    assert_output --partial "RSA 2048-bit — classical"
 }
 
 @test "SSH key hygiene: no keys produces info message" {
@@ -1361,7 +1371,8 @@ SSHEOF
     grep -q "StrictHostKeyChecking yes" "${TEST_HOME}/.ssh/config"
     # The global (Host *) value must be replaced
     grep -q "StrictHostKeyChecking accept-new" "${TEST_HOME}/.ssh/config"
-    ! grep -q "StrictHostKeyChecking ask" "${TEST_HOME}/.ssh/config"
+    run grep -q "StrictHostKeyChecking ask" "${TEST_HOME}/.ssh/config"
+    assert_failure
 }
 
 @test "audit treats host-specific directive as not set globally" {
@@ -1382,7 +1393,8 @@ SSHEOF
 
     grep -q "HashKnownHosts yes" "${TEST_HOME}/.ssh/config"
     # No Host * block should be created for a simple file
-    ! grep -q "^Host" "${TEST_HOME}/.ssh/config"
+    run grep -q "^Host" "${TEST_HOME}/.ssh/config"
+    assert_failure
 }
 
 # ===========================================================================
@@ -1600,9 +1612,12 @@ SSHEOF
 
     run apply_dispatch_hooks
     assert_success
-    [ -x "${TEST_HOME}/.config/git/hooks/pre-push" ]
     [ -x "${TEST_HOME}/.config/git/hooks/commit-msg" ]
     [ -x "${TEST_HOME}/.config/git/hooks/post-checkout" ]
+    # pre-push is a scanning hook now, installed by apply_prepush_hook
+    [ ! -e "${TEST_HOME}/.config/git/hooks/pre-push" ]
+    grep -q 'dev-harden.trustLocalHooks' "${TEST_HOME}/.config/git/hooks/commit-msg"
+    grep -q 'git-common-dir' "${TEST_HOME}/.config/git/hooks/commit-msg"
 }
 
 @test "apply_dispatch_hooks is a no-op when hooksPath is not set" {
@@ -1626,6 +1641,8 @@ SSHEOF
 touch .local-hook-ran
 LOCALEOF
     chmod +x .git/hooks/pre-commit
+
+    git config dev-harden.trustLocalHooks true
 
     run env SKIP_GITLEAKS=1 "${TEST_HOME}/.config/git/hooks/pre-commit"
     assert_success
@@ -1684,10 +1701,14 @@ LOCALEOF
     # security-tier finding for an unencrypted key.
     ssh-keygen -t ed25519 -f "${TEST_HOME}/.ssh/id_ed25519_signing" -N "harden-test-pass" -q
     git config --global user.signingkey "${TEST_HOME}/.ssh/id_ed25519_signing.pub"
+    # A signing key must be verifiable: list it in allowed_signers.
+    printf 'test@example.com %s\n' "$(cat "${TEST_HOME}/.ssh/id_ed25519_signing.pub")" \
+        > "${TEST_HOME}/.config/git/allowed_signers"
 
     # Hooks (with dispatch stubs), gitignore, SSH config
     source_functions
     write_precommit_hook "${TEST_HOME}/.config/git/hooks/pre-commit"
+    write_prepush_hook "${TEST_HOME}/.config/git/hooks/pre-push"
     AUTO_YES=true
     apply_dispatch_hooks
     printf '.env\n*.pem\n*.key\n' > "${TEST_HOME}/.config/git/ignore"
@@ -2444,6 +2465,8 @@ SSHEOF
     AUTO_YES=true
     : > "${HOME}/.ssh/config"
     start_test_agent
+    ssh-keygen -t ed25519 -f "${TEST_HOME}/vault-key" -N "" -q
+    ssh-add "${TEST_HOME}/vault-key" >/dev/null 2>&1
     ln -s "$SSH_AUTH_SOCK" "${TEST_HOME}/.bitwarden-ssh-agent.sock"
     # SSH_AUTH_SOCK must NOT already point at the vault socket.
     unset SSH_AUTH_SOCK
@@ -2451,6 +2474,21 @@ SSHEOF
     run apply_identity_agent_offer
     assert_success
     grep -q "IdentityAgent ${TEST_HOME}/.bitwarden-ssh-agent.sock" "${HOME}/.ssh/config"
+}
+
+@test "apply_identity_agent_offer: -y skips a vault socket that holds no keys" {
+    source_functions
+    AUTO_YES=true
+    : > "${HOME}/.ssh/config"
+    start_test_agent
+    ln -s "$SSH_AUTH_SOCK" "${TEST_HOME}/.bitwarden-ssh-agent.sock"
+    unset SSH_AUTH_SOCK
+
+    run apply_identity_agent_offer
+    assert_success
+    assert_output --partial "holds no keys"
+    run grep -q "IdentityAgent" "${HOME}/.ssh/config"
+    assert_failure
 }
 
 @test "apply_identity_agent_offer: never overwrites an existing IdentityAgent" {
@@ -2959,23 +2997,21 @@ SSHEOF
     refute [ -z "$no_rg" ]
 }
 
-# Symlink content-scan gate: a symlinked content-file is reported by its link
-# path (never silently dropped) but is NOT read through (no content scan).
-@test "secret inventory: symlinked content-file reported, not read through" {
+# Fixed-path entries that are symlinks (dotfile managers) are read through the
+# link; the finding names the link path and never shows the value.
+@test "secret inventory: symlinked content-file reported by its link path" {
     source_functions
     mkdir -p "${HOME}/.aws"
     printf 'aws_secret_access_key=SENTINEL_LEAK_CHECK\n' > "${HOME}/realcreds"
     ln -s "${HOME}/realcreds" "${HOME}/.aws/credentials"
 
     run audit_secret_inventory
-    # Spec FR1 'Symlinks' / Edge Cases: the link PATH is still reported.
     assert_output --partial "AWS static keys: ${HOME}/.aws/credentials"
-    # ...but the target's value is never read through the link.
     refute_output --partial "SENTINEL_LEAK_CHECK"
 }
 
 # Same obligation for the Docker json-marker-style helper.
-@test "secret inventory: symlinked docker config reported, not read through" {
+@test "secret inventory: symlinked docker config with embedded auth is reported" {
     source_functions
     mkdir -p "${HOME}/.docker"
     printf '{"auths":{"r.io":{"auth":"SENTINEL_LEAK_CHECK"}}}\n' > "${HOME}/realdocker"
@@ -2985,18 +3021,6 @@ SSHEOF
     assert_output --partial "Docker registry auth"
     assert_output --partial "${HOME}/.docker/config.json"
     refute_output --partial "SENTINEL_LEAK_CHECK"
-}
-
-# A symlinked content-file with NO real credential is still reported (the link
-# path is the finding; existence of the credential path is itself meaningful).
-@test "secret inventory: symlinked content-file is a security finding" {
-    source_functions
-    mkdir -p "${HOME}/.aws"
-    printf 'no secret here at all\n' > "${HOME}/realcreds"
-    ln -s "${HOME}/realcreds" "${HOME}/.aws/credentials"
-
-    run audit_secret_inventory
-    assert_output --partial "AWS static keys: ${HOME}/.aws/credentials"
 }
 
 # ===========================================================================
@@ -4030,4 +4054,2586 @@ SSHEOF
     run identities_only_guard
     assert_failure
     refute [ -f "${HOME}/.ssh/gone.pub" ]
+}
+
+# ===========================================================================
+# v1.1.0: review hardening (trust-gated hooks, audit-gate consistency,
+# git version, multi-scope config, environment overrides, inventory)
+# ===========================================================================
+
+# Helper: a repo whose planted post-index-change hook leaves a marker file.
+make_repo_with_planted_hook() {
+    mkdir -p "${TEST_HOME}/repo"
+    cd "${TEST_HOME}/repo"
+    git init -q
+    cat > .git/hooks/post-index-change <<'HOOKEOF'
+#!/usr/bin/env bash
+touch "${HOME}/planted-hook-ran"
+HOOKEOF
+    chmod +x .git/hooks/post-index-change
+}
+
+install_trust_gated_stubs() {
+    git config --global core.hooksPath "~/.config/git/hooks"
+    source_functions
+    AUTO_YES=true
+    apply_dispatch_hooks >/dev/null 2>&1
+}
+
+@test "dispatch stub does not run a planted hook in an untrusted repo" {
+    install_trust_gated_stubs
+    make_repo_with_planted_hook
+    touch f
+
+    run git add f
+    assert_success
+    assert_output --partial "skipped untrusted repo-local hook"
+    [ ! -e "${HOME}/planted-hook-ran" ]
+}
+
+@test "dispatch stub runs the repo hook once the repo opts in via local config" {
+    install_trust_gated_stubs
+    make_repo_with_planted_hook
+    git config dev-harden.trustLocalHooks true
+    touch f
+
+    run git add f
+    assert_success
+    [ -e "${HOME}/planted-hook-ran" ]
+}
+
+@test "global trust key does not trust every repository" {
+    install_trust_gated_stubs
+    make_repo_with_planted_hook
+    git config --global dev-harden.trustLocalHooks true
+    touch f
+
+    run git add f
+    [ ! -e "${HOME}/planted-hook-ran" ]
+}
+
+@test "dispatch stub finds hooks in the common dir from a linked worktree" {
+    install_trust_gated_stubs
+    make_repo_with_planted_hook
+    git config dev-harden.trustLocalHooks true
+    git -c core.hooksPath=/dev/null commit -q --allow-empty -m init
+    git -c core.hooksPath=/dev/null worktree add -q "${TEST_HOME}/wt"
+    rm -f "${HOME}/planted-hook-ran"
+    cd "${TEST_HOME}/wt"
+    touch g
+
+    run git add g
+    assert_success
+    [ -e "${HOME}/planted-hook-ran" ]
+}
+
+@test "audit flags an old untrusted dispatch stub as a security issue and apply upgrades it" {
+    git config --global core.hooksPath "~/.config/git/hooks"
+    source_functions
+    mkdir -p "$HOOKS_DIR"
+    local name
+    for name in "${DISPATCH_HOOK_NAMES[@]}"; do
+        cat > "${HOOKS_DIR}/${name}" <<'OLDEOF'
+#!/usr/bin/env bash
+# Installed by git-harden.sh — dispatch stub.
+git_dir="$(git rev-parse --git-dir 2>/dev/null)" || exit 0
+local_hook="${git_dir}/hooks/$(basename "$0")"
+[[ -x "$local_hook" ]] && exec "$local_hook" "$@"
+exit 0
+OLDEOF
+        chmod +x "${HOOKS_DIR}/${name}"
+    done
+
+    set_tier security
+    TIER_SECURITY_ISSUES=0
+    audit_global_hooks 2>"${TEST_HOME}/audit.err"
+    run cat "${TEST_HOME}/audit.err"
+    assert_output --partial "run ANY repo-local hook"
+    [ "$TIER_SECURITY_ISSUES" -ge 1 ]
+
+    AUTO_YES=true
+    apply_dispatch_hooks >/dev/null 2>&1
+    grep -q 'dev-harden.trustLocalHooks' "${HOOKS_DIR}/commit-msg"
+}
+
+@test "user-managed hooks are never overwritten by the upgrade" {
+    git config --global core.hooksPath "~/.config/git/hooks"
+    source_functions
+    mkdir -p "$HOOKS_DIR"
+    printf '#!/bin/sh\necho mine\n' > "${HOOKS_DIR}/commit-msg"
+    chmod +x "${HOOKS_DIR}/commit-msg"
+    AUTO_YES=true
+
+    apply_dispatch_hooks >/dev/null 2>&1
+    grep -q 'echo mine' "${HOOKS_DIR}/commit-msg"
+}
+
+@test "pre-push hook forwards stdin to a trusted repo-local pre-push hook" {
+    source_functions
+    write_prepush_hook "${HOOKS_DIR}/pre-push" 2>/dev/null
+    mkdir -p "${TEST_HOME}/repo"
+    cd "${TEST_HOME}/repo"
+    git init -q
+    git config dev-harden.trustLocalHooks true
+    cat > .git/hooks/pre-push <<'LOCALEOF'
+#!/usr/bin/env bash
+cat > "${HOME}/pre-push-stdin"
+LOCALEOF
+    chmod +x .git/hooks/pre-push
+
+    run env SKIP_GITLEAKS=1 bash -c "printf 'refs/heads/a 1111 refs/heads/a 0000\n' | '${HOOKS_DIR}/pre-push' origin url"
+    assert_success
+    grep -q 'refs/heads/a 1111' "${HOME}/pre-push-stdin"
+}
+
+@test "pre-push hook blocks a push whose commits contain a secret" {
+    command -v gitleaks >/dev/null 2>&1 || skip "gitleaks not installed"
+    source_functions
+    write_prepush_hook "${HOOKS_DIR}/pre-push" 2>/dev/null
+    git config --global core.hooksPath "~/.config/git/hooks"
+    git init -q --bare "${TEST_HOME}/remote.git"
+    mkdir -p "${TEST_HOME}/repo"
+    cd "${TEST_HOME}/repo"
+    git init -q
+    git remote add origin "${TEST_HOME}/remote.git"
+    printf 'aws_access_key_id = %s\n' "AKIAQYLPMN5HHHFPZAM2" > leak.txt # gitleaks:allow (fake fixture the hook must catch)
+    printf 'aws_secret_access_key = %s\n' "wJalrXUtnFEMI/K7MDENG/bPxRfiCYzEXAMPLEKEY" >> leak.txt
+    git add leak.txt
+    git commit -q --no-verify -m leak
+
+    run git push origin HEAD:main
+    assert_failure
+    assert_output --partial "push blocked"
+
+    run env SKIP_GITLEAKS=1 git push -q origin HEAD:main
+    assert_success
+}
+
+@test "-y followed by --audit passes the security gate in a clean HOME" {
+    run bash "$SCRIPT" -y
+    assert_success
+
+    run bash "$SCRIPT" --audit
+    assert_success
+    assert_output --partial "security: 0"
+}
+
+@test "audit counts missing signing as hygiene when no key is configured" {
+    source_functions
+    TIER_SECURITY_ISSUES=0
+    TIER_HYGIENE_ISSUES=0
+    audit_signing 2>/dev/null
+    [ "$TIER_SECURITY_ISSUES" -eq 2 ]   # gpg.format + allowedSignersFile only
+    [ "$TIER_HYGIENE_ISSUES" -eq 4 ]
+}
+
+@test "audit keeps signing enforcement at security tier once a key exists" {
+    ssh-keygen -t ed25519 -f "${TEST_HOME}/.ssh/id_ed25519_signing" -N "" -q
+    git config --global user.signingkey "${TEST_HOME}/.ssh/id_ed25519_signing.pub"
+    source_functions
+    TIER_SECURITY_ISSUES=0
+    audit_signing 2>/dev/null
+    # gpg.format, allowedSignersFile, commit/tag gpgsign, forceSignAnnotated,
+    # plus the key itself: it is not listed in allowed_signers
+    [ "$TIER_SECURITY_ISSUES" -eq 6 ]
+}
+
+@test "audit treats FIDO security-key handles as OK, not as plaintext keys" {
+    source_functions
+    printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nxx\n-----END OPENSSH PRIVATE KEY-----\n' > "${HOME}/.ssh/id_ed25519_sk"
+    private_key_type() { printf 'sk-ssh-ed25519@openssh.com'; }
+
+    run audit_ssh_private_keys
+    assert_output --partial "Security-key handle id_ed25519_sk"
+    refute_output --partial "Unencrypted private key"
+}
+
+@test "audit still flags an unencrypted software key" {
+    ssh-keygen -t ed25519 -f "${HOME}/.ssh/plain" -N "" -q
+    source_functions
+
+    run audit_ssh_private_keys
+    assert_output --partial "Unencrypted private key on disk"
+}
+
+@test "git_version_has_fix applies the per-track minimums" {
+    source_functions
+    local may24="2.39.4 2.40.2 2.41.1 2.42.2 2.43.4 2.44.1 2.45.1"
+    local jul25="2.43.7 2.44.4 2.45.4 2.46.4 2.47.3 2.48.2 2.49.1 2.50.1"
+    git_version_has_fix "2.39.5" "$may24"
+    git_version_has_fix "2.46.0" "$may24"
+    run git_version_has_fix "2.38.9" "$may24"
+    assert_failure
+    run git_version_has_fix "2.45.0" "$may24"
+    assert_failure
+    git_version_has_fix "2.43.7" "$jul25"
+    run git_version_has_fix "2.43.6" "$jul25"
+    assert_failure
+    run git_version_has_fix "2.42.9" "$jul25"
+    assert_failure
+    git_version_has_fix "2.51.0" "$jul25"
+}
+
+@test "audit flags an unpatched git as a security issue with the upgrade target" {
+    source_functions
+    GIT_VERSION="2.39.5"
+    GIT_VERSION_STRING="git version 2.39.5 (Apple Git-154)"
+    git_distro_package() { return 0; }   # not distro-packaged, even in a Linux container
+    TIER_SECURITY_ISSUES=0
+    audit_git_version 2>"${TEST_HOME}/v.err"
+    run cat "${TEST_HOME}/v.err"
+    assert_output --partial "lacks the 2025-07 security release"
+    assert_output --partial "upgrade to git >= 2.50.1"
+    assert_output --partial "Apple's bundled git"
+    [ "$TIER_SECURITY_ISSUES" -eq 2 ]
+}
+
+@test "audit accepts a patched git" {
+    source_functions
+    GIT_VERSION="2.50.1"
+    GIT_VERSION_STRING="git version 2.50.1 (Apple Git-155)"
+    run audit_git_version
+    assert_output --partial "includes every known client-side security fix"
+}
+
+@test "core.symlinks is only recommended while git lacks the CVE-2024-32002 fix" {
+    source_functions
+    GIT_VERSION="2.55.0"
+    run audit_symlinks
+    assert_output --partial "not needed"
+    GIT_VERSION="2.39.3"
+    run audit_symlinks
+    assert_output --partial "[MISS] core.symlinks"
+}
+
+@test "audit treats pinned-default settings as OK when unset" {
+    source_functions
+    run audit_git_config
+    assert_output --partial "transfer.bundleURI unset (git default: false)"
+    assert_output --partial "submodule.recurse unset (git default: false)"
+    assert_output --partial "protocol ext: never (git default)"
+    assert_output --partial "protocol.version unset (git default: 2)"
+}
+
+@test "audit flags ext as allowed when protocol.allow=always" {
+    git config --global protocol.allow always
+    source_functions
+    run audit_git_config
+    assert_output --partial "protocol ext: always via protocol.allow"
+}
+
+@test "fetch.fsckObjects inherits transfer.fsckObjects" {
+    git config --global transfer.fsckObjects true
+    source_functions
+    run audit_git_config
+    assert_output --partial "fetch.fsckObjects unset (inherits transfer.fsckObjects = true)"
+}
+
+@test "audit accepts core.fsmonitor=true (built-in daemon)" {
+    git config --global core.fsmonitor true
+    source_functions
+    run audit_fsmonitor
+    assert_output --partial "[OK]"
+}
+
+@test "audit mentions a leftover merge.ff=only without counting it" {
+    git config --global merge.ff only
+    source_functions
+    run audit_git_config
+    assert_output --partial "merge.ff = only is no longer recommended"
+}
+
+@test "audit sees a plaintext credential store in the system scope" {
+    git config --file "$GIT_CONFIG_SYSTEM" credential.helper store
+    git config --global credential.helper osxkeychain
+    source_functions
+    run audit_credential_helpers
+    assert_output --partial "credential.helper = store (system scope) (INSECURE"
+}
+
+@test "an empty global credential.helper resets inherited system helpers" {
+    git config --file "$GIT_CONFIG_SYSTEM" credential.helper store
+    git config --global --add credential.helper ""
+    git config --global --add credential.helper osxkeychain
+    source_functions
+    run audit_credential_helpers
+    refute_output --partial "INSECURE"
+}
+
+@test "audit sees a URL-scoped plaintext credential helper" {
+    git config --global 'credential.https://example.com.helper' store
+    source_functions
+    run audit_credential_helpers
+    assert_output --partial "credential.https://example.com.helper = store"
+}
+
+@test "apply replaces a system-scope store helper via an empty reset entry" {
+    git config --file "$GIT_CONFIG_SYSTEM" credential.helper store
+    source_functions
+    AUTO_YES=true
+    PLATFORM="macos"
+    DETECTED_CRED_HELPER="osxkeychain"
+    apply_credential_helper 2>/dev/null
+
+    # bats drops empty lines from $lines, so read the list directly.
+    [ "$(git config --global --get-all credential.helper | sed -n 1p)" = "" ]
+    [ "$(git config --global --get-all credential.helper | sed -n 2p)" = "osxkeychain" ]
+    run audit_credential_helpers
+    refute_output --partial "INSECURE"
+}
+
+@test "apply keeps the user's other global helpers when removing store" {
+    git config --global --add credential.helper store
+    git config --global --add credential.helper "!gh auth git-credential"
+    source_functions
+    AUTO_YES=true
+    DETECTED_CRED_HELPER="osxkeychain"
+    apply_credential_helper 2>/dev/null
+
+    run git config --global --get-all credential.helper
+    refute_output --partial "store"
+    assert_output --partial "!gh auth git-credential"
+}
+
+@test "audit flags safe.directory=* in the system scope" {
+    git config --file "$GIT_CONFIG_SYSTEM" safe.directory '*'
+    source_functions
+    run audit_safe_directory
+    assert_output --partial "safe.directory = * (system scope)"
+}
+
+@test "audit flags a URL-scoped http.sslVerify=false" {
+    git config --global 'http.https://internal.example.sslVerify' false
+    source_functions
+    run audit_ssl_verify
+    assert_output --partial "TLS verification disabled for that URL"
+}
+
+@test "audit flags GIT_SSL_NO_VERIFY in the environment as a security issue" {
+    run env GIT_SSL_NO_VERIFY=1 bash "$SCRIPT" --audit
+    [ "$status" -eq 2 ]
+    assert_output --partial "GIT_SSL_NO_VERIFY is set in this environment"
+}
+
+@test "audit flags GIT_SSL_NO_VERIFY exported from a shell rc file" {
+    printf 'export GIT_SSL_NO_VERIFY=true\n' > "${HOME}/.zshrc"
+    source_functions
+    run audit_git_env_overrides
+    assert_output --partial "GIT_SSL_NO_VERIFY is set in ${HOME}/.zshrc"
+}
+
+@test "audit ignores a commented-out override in a shell rc file" {
+    printf '# export GIT_SSL_NO_VERIFY=true\n' > "${HOME}/.bashrc"
+    source_functions
+    run audit_git_env_overrides
+    assert_output --partial "No environment overrides"
+}
+
+@test "audit flags injected config that touches a guarded key, without the value" {
+    source_functions
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.sslVerify GIT_CONFIG_VALUE_0=false
+    run audit_git_env_overrides
+    unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+    assert_output --partial "GIT_CONFIG_KEY_0 overrides http.sslVerify"
+    refute_output --partial "false"
+}
+
+@test "audit flags GIT_ALLOW_PROTOCOL that re-enables ext" {
+    source_functions
+    GIT_ALLOW_PROTOCOL="https:ssh:ext" run audit_git_env_overrides
+    assert_output --partial "allows: ext"
+}
+
+@test "inventory reports static AWS keys placed in ~/.aws/config" {
+    mkdir -p "${HOME}/.aws"
+    printf '[profile x]\naws_access_key_id = AKIA0000\naws_secret_access_key = abc\n' > "${HOME}/.aws/config"
+    source_functions
+    run audit_secret_inventory
+    assert_output --partial "AWS static keys in config: ${HOME}/.aws/config"
+}
+
+@test "inventory reports the gcloud credentials database" {
+    mkdir -p "${HOME}/.config/gcloud"
+    if command -v sqlite3 >/dev/null 2>&1; then
+        sqlite3 "${HOME}/.config/gcloud/credentials.db" \
+            "CREATE TABLE credentials (account_id TEXT PRIMARY KEY, value BLOB); INSERT INTO credentials VALUES ('a', 'x');"
+    else
+        printf 'x' > "${HOME}/.config/gcloud/credentials.db"
+    fi
+    source_functions
+    run audit_secret_inventory
+    assert_output --partial "gcloud CLI credentials"
+}
+
+@test "inventory ignores an empty gcloud credentials database" {
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+    mkdir -p "${HOME}/.config/gcloud"
+    sqlite3 "${HOME}/.config/gcloud/credentials.db" \
+        "CREATE TABLE credentials (account_id TEXT PRIMARY KEY, value BLOB);"
+    source_functions
+    run audit_secret_inventory
+    refute_output --partial "gcloud CLI credentials"
+}
+
+@test "inventory reports Vault, wrangler and Fly tokens but not an empty Fly token" {
+    printf 'hvs.example\n' > "${HOME}/.vault-token"
+    mkdir -p "${HOME}/.wrangler/config" "${HOME}/.fly"
+    printf 'oauth_token = "abc"\n' > "${HOME}/.wrangler/config/default.toml"
+    printf 'access_token: ""\n' > "${HOME}/.fly/config.yml"
+    source_functions
+    run audit_secret_inventory
+    assert_output --partial "HashiCorp Vault token"
+    assert_output --partial "Cloudflare wrangler token"
+    refute_output --partial "Fly.io flyctl token"
+}
+
+@test "inventory reports a plaintext rclone.conf but not an encrypted one" {
+    mkdir -p "${HOME}/.config/rclone"
+    printf '[s3]\ntype = s3\nsecret_access_key = abc\n' > "${HOME}/.config/rclone/rclone.conf"
+    source_functions
+    run audit_secret_inventory
+    assert_output --partial "rclone remote credentials"
+
+    printf '# Encrypted rclone configuration File\n\nRCLONE_ENCRYPT_V0:\nabc\n' > "${HOME}/.config/rclone/rclone.conf"
+    run audit_secret_inventory
+    refute_output --partial "rclone remote credentials"
+}
+
+@test "inventory reports credentials embedded in the global git config" {
+    git config --global 'url.https://bot:s3cr3t@git.example.com/.insteadOf' 'https://git.example.com/'
+    source_functions
+    run audit_secret_inventory
+    assert_output --partial "git config with embedded credentials"
+    refute_output --partial "s3cr3t"
+}
+
+@test "inventory reports an Authorization extraHeader in the git config" {
+    git config --global http.extraHeader "Authorization: Bearer abc"
+    source_functions
+    run audit_secret_inventory
+    assert_output --partial "git config with embedded credentials"
+}
+
+@test "inventory does not flag a git config without credentials" {
+    source_functions
+    run audit_secret_inventory
+    refute_output --partial "git config with embedded credentials"
+}
+
+@test "inventory reports a token pasted into shell history" {
+    printf 'curl -H "Authorization: token ghp_%s" x\n' "abcdefghijklmnopqrstuvwxyz0123456789" > "${HOME}/.zsh_history"
+    source_functions
+    run audit_secret_inventory
+    assert_output --partial "secret-shaped string in shell history"
+    refute_output --partial "ghp_abc"
+}
+
+@test "advisor store example keeps the secret out of argv" {
+    printf 'TOKEN=abc\n' > "${HOME}/.zshrc"
+    source_functions
+    audit_secret_inventory 2>/dev/null
+    run secret_advisor
+    assert_output --partial "read -rs SECRET"
+    assert_output --partial "op item create -"
+    refute_output --partial "credential=PASTE"
+}
+
+@test "default scan depth reaches four directory levels below HOME" {
+    mkdir -p "${HOME}/src/org/group/repo"
+    printf 'X=1\n' > "${HOME}/src/org/group/repo/.env"
+    source_functions
+    run audit_secret_inventory
+    assert_output --partial "${HOME}/src/org/group/repo/.env"
+}
+
+@test "audit accepts a bounded AddKeysToAgent and warns on yes" {
+    source_functions
+    OPENSSH_VERSION="9.0"
+    printf 'AddKeysToAgent confirm\n' > "${HOME}/.ssh/config"
+    run audit_add_keys_to_agent
+    assert_output --partial "[OK]"
+    printf 'AddKeysToAgent yes\n' > "${HOME}/.ssh/config"
+    run audit_add_keys_to_agent
+    assert_output --partial "holds file keys until the agent exits"
+}
+
+@test "apply replaces AddKeysToAgent yes with a lifetime but keeps confirm" {
+    source_functions
+    AUTO_YES=true
+    OPENSSH_VERSION="9.0"
+    printf 'AddKeysToAgent yes\n' > "${HOME}/.ssh/config"
+    apply_add_keys_to_agent 2>/dev/null
+    grep -q "AddKeysToAgent 8h" "${HOME}/.ssh/config"
+
+    printf 'AddKeysToAgent confirm\n' > "${HOME}/.ssh/config"
+    apply_add_keys_to_agent 2>/dev/null
+    grep -q "AddKeysToAgent confirm" "${HOME}/.ssh/config"
+}
+
+@test "apply no longer writes PubkeyAcceptedAlgorithms" {
+    run bash "$SCRIPT" -y
+    assert_success
+    run grep -qi 'PubkeyAccepted' "${HOME}/.ssh/config"
+    assert_failure
+}
+
+@test "audit reports IdentitiesOnly as hygiene when enabling it would lock out agent keys" {
+    source_functions
+    start_test_agent
+    ssh-keygen -t ed25519 -f "${TEST_HOME}/agentonly" -N "" -q
+    ssh-add "${TEST_HOME}/agentonly" >/dev/null 2>&1
+    rm -f "${TEST_HOME}/agentonly" "${TEST_HOME}/agentonly.pub"
+    printf 'StrictHostKeyChecking accept-new\n' > "${HOME}/.ssh/config"
+    TIER_SECURITY_ISSUES=0
+
+    audit_identities_only 2>"${TEST_HOME}/io.err"
+    run cat "${TEST_HOME}/io.err"
+    assert_output --partial "enabling it now would stop your agent-held keys"
+    [ "$TIER_SECURITY_ISSUES" -eq 0 ]
+}
+
+@test "enable_signing tells the user to register a forge signing key" {
+    ssh-keygen -t ed25519 -f "${TEST_HOME}/.ssh/id_ed25519_signing" -N "" -q
+    source_functions
+    verify_signing_setup() { return 0; }
+    run enable_signing "${TEST_HOME}/.ssh/id_ed25519_signing.pub"
+    assert_output --partial "Key type: Signing Key"
+    assert_output --partial "Usage type: Signing"
+}
+
+@test "revoking the old signing key makes git reject its signatures" {
+    ssh-keygen -t ed25519 -f "${TEST_HOME}/.ssh/id_ed25519_signing" -N "" -q -C "test@example.com"
+    git config --global gpg.format ssh
+    git config --global user.signingkey "${TEST_HOME}/.ssh/id_ed25519_signing.pub"
+    git config --global gpg.ssh.allowedSignersFile "${TEST_HOME}/.config/git/allowed_signers"
+    printf 'test@example.com %s\n' "$(cut -d' ' -f1,2 "${TEST_HOME}/.ssh/id_ed25519_signing.pub")" > "${TEST_HOME}/.config/git/allowed_signers"
+    mkdir -p "${TEST_HOME}/repo"
+    cd "${TEST_HOME}/repo"
+    git init -q
+    git -c core.hooksPath=/dev/null commit -q -S --allow-empty -m signed
+    git verify-commit HEAD 2>/dev/null
+
+    source_functions
+    AUTO_YES=false
+    prompt_yn() { return 0; }
+    offer_signing_key_revocation "${TEST_HOME}/.ssh/id_ed25519_signing.pub" 2>/dev/null
+
+    [ "$(git config --global gpg.ssh.revocationFile)" = "~/.config/git/revoked_signers" ]
+    run git verify-commit HEAD
+    assert_failure
+}
+
+@test "audit treats an old dev-harden pre-push dispatch stub as ours, not user-managed" {
+    source_functions
+    mkdir -p "$HOOKS_DIR"
+    cat > "${HOOKS_DIR}/pre-push" <<'OLDEOF'
+#!/usr/bin/env bash
+# Installed by dev-harden.sh — dispatch stub.
+git_dir="$(git rev-parse --git-dir 2>/dev/null)" || exit 0
+local_hook="${git_dir}/hooks/$(basename "$0")"
+[[ -x "$local_hook" ]] && exec "$local_hook" "$@"
+exit 0
+OLDEOF
+    chmod +x "${HOOKS_DIR}/pre-push"
+
+    run audit_scanning_hook pre-push
+    assert_output --partial "runs ANY repo-local pre-push hook"
+    refute_output --partial "user-managed"
+
+    AUTO_YES=true
+    apply_prepush_hook 2>/dev/null
+    grep -q 'gitleaks' "${HOOKS_DIR}/pre-push"
+    grep -q 'dev-harden.trustLocalHooks' "${HOOKS_DIR}/pre-push"
+}
+
+@test "walk reports a .env in the cwd once even when HOME also covers it" {
+    mkdir -p "${HOME}/proj"
+    printf 'X=1\n' > "${HOME}/proj/.env"
+    cd "${HOME}/proj"
+    source_functions
+    run audit_secret_walk
+    [ "$(printf '%s\n' "$output" | grep -c '\.env file:')" -eq 1 ]
+}
+
+@test "walk reports a .env in a cwd outside HOME" {
+    local outside
+    outside="$(mktemp -d)"
+    printf 'X=1\n' > "${outside}/.env"
+    cd "$outside"
+    source_functions
+    run audit_secret_walk
+    rm -rf "$outside"
+    assert_output --partial ".env file:"
+}
+
+@test "batched json scan reports only service-account keys" {
+    mkdir -p "${HOME}/proj"
+    printf '{"type": "service_account", "private_key": "x"}\n' > "${HOME}/proj/sa.json"
+    printf '{"type": "service_account"}\n' > "${HOME}/proj/nokey.json"
+    printf '{"name": "pkg"}\n' > "${HOME}/proj/package.json"
+    source_functions
+    run audit_secret_walk
+    assert_output --partial "GCP service-account key: ${HOME}/proj/sa.json"
+    refute_output --partial "nokey.json"
+    refute_output --partial "package.json"
+}
+
+@test "audit ignores the empty reset entry gh writes before its URL-scoped helper" {
+    git config --global --add 'credential.https://github.com.helper' ""
+    git config --global --add 'credential.https://github.com.helper' "!gh auth git-credential"
+    source_functions
+    run audit_credential_helpers
+    refute_output --partial "not a known keychain-backed helper"
+    assert_output --partial "delegates to the forge CLI"
+}
+
+@test "an old-looking distro-packaged git is hygiene tier (fixes may be backported)" {
+    source_functions
+    GIT_VERSION="2.43.0"
+    GIT_VERSION_STRING="git version 2.43.0"
+    git_distro_package() { printf 'git 1:2.43.0-1ubuntu7.3'; }
+    TIER_SECURITY_ISSUES=0
+    TIER_HYGIENE_ISSUES=0
+    audit_git_version 2>"${TEST_HOME}/v.err"
+    run cat "${TEST_HOME}/v.err"
+    assert_output --partial "distro package git 1:2.43.0-1ubuntu7.3"
+    assert_output --partial "backport"
+    [ "$TIER_SECURITY_ISSUES" -eq 0 ]
+    [ "$TIER_HYGIENE_ISSUES" -eq 1 ]
+}
+
+@test "a self-built old git stays security tier" {
+    source_functions
+    GIT_VERSION="2.43.0"
+    GIT_VERSION_STRING="git version 2.43.0"
+    git_distro_package() { return 0; }
+    TIER_SECURITY_ISSUES=0
+    audit_git_version 2>/dev/null
+    [ "$TIER_SECURITY_ISSUES" -eq 3 ]
+}
+
+# --- review follow-ups ------------------------------------------------------
+
+@test "audit reads ~/.config/git/config even when ~/.gitconfig exists" {
+    unset GIT_CONFIG_GLOBAL
+    git config --file "${HOME}/.gitconfig" user.name "Test User"
+    git config --file "${HOME}/.config/git/config" http.sslVerify false
+    git config --file "${HOME}/.config/git/config" credential.helper store
+    source_functions
+    run audit_ssl_verify
+    assert_output --partial "http.sslVerify = false"
+    run audit_credential_helpers
+    assert_output --partial "credential.helper = store"
+}
+
+@test "~/.gitconfig overrides the XDG file for single-valued keys" {
+    unset GIT_CONFIG_GLOBAL
+    git config --file "${HOME}/.config/git/config" http.sslVerify false
+    git config --file "${HOME}/.gitconfig" http.sslVerify true
+    source_functions
+    run audit_ssl_verify
+    assert_output --partial "http.sslVerify = true"
+}
+
+@test "apply removes a plaintext store from the XDG global file" {
+    unset GIT_CONFIG_GLOBAL
+    git config --file "${HOME}/.gitconfig" user.name "Test User"
+    git config --file "${HOME}/.config/git/config" credential.helper store
+    source_functions
+    AUTO_YES=true
+    DETECTED_CRED_HELPER="osxkeychain"
+    apply_credential_helper 2>/dev/null
+    run audit_credential_helpers
+    refute_output --partial "INSECURE"
+    assert_output --partial "osxkeychain"
+}
+
+@test "apply keeps the user's own reset entry so a system store stays disabled" {
+    git config --file "$GIT_CONFIG_SYSTEM" credential.helper store
+    git config --global --add credential.helper ""
+    git config --global --add credential.helper store
+    source_functions
+    AUTO_YES=true
+    DETECTED_CRED_HELPER="osxkeychain"
+    apply_credential_helper 2>/dev/null
+    run audit_credential_helpers
+    refute_output --partial "INSECURE"
+}
+
+@test "apply removes a URL-scoped plaintext store" {
+    git config --global 'credential.https://example.com.helper' store
+    source_functions
+    AUTO_YES=true
+    DETECTED_CRED_HELPER="osxkeychain"
+    apply_credential_helper 2>/dev/null
+    run audit_credential_helpers
+    refute_output --partial "INSECURE"
+}
+
+@test "apply warns instead of claiming success when a store lives in an included file" {
+    printf '[credential]\n\thelper = store\n' > "${HOME}/inc.gitconfig"
+    git config --global include.path "${HOME}/inc.gitconfig"
+    source_functions
+    AUTO_YES=true
+    DETECTED_CRED_HELPER="osxkeychain"
+    run apply_credential_helper
+    assert_output --partial "still effective"
+    refute_output --partial "Plaintext credential helper removed"
+}
+
+@test "-y followed by --audit passes when a URL-scoped store was present" {
+    git config --global 'credential.https://example.com.helper' store
+    run bash "$SCRIPT" -y
+    assert_success
+    run bash "$SCRIPT" --audit
+    assert_success
+}
+
+@test "audit never prints an inline helper that echoes a password" {
+    git config --global 'credential.https://git.example.com.helper' '!f() { echo username=bot; echo password=hunter2; }; f'
+    source_functions
+    run audit_credential_helpers
+    assert_output --partial "inline shell helper, not shown"
+    refute_output --partial "hunter2"
+}
+
+@test "audit redacts a token embedded in an injected config key" {
+    source_functions
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0='url.https://x-access-token:ghp_SECRETSECRET@github.com/.insteadOf' GIT_CONFIG_VALUE_0='https://github.com/'
+    run audit_git_env_overrides
+    unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+    assert_output --partial "GIT_CONFIG_KEY_0 overrides"
+    refute_output --partial "ghp_SECRETSECRET"
+}
+
+@test "audit flags GIT_SSL_NO_VERIFY even when set to an empty value" {
+    run env GIT_SSL_NO_VERIFY= bash "$SCRIPT" --audit
+    [ "$status" -eq 2 ]
+    assert_output --partial "GIT_SSL_NO_VERIFY is set in this environment"
+}
+
+@test "audit does not flag 'unset GIT_SSL_NO_VERIFY' in a shell rc file" {
+    printf 'unset GIT_SSL_NO_VERIFY\n' > "${HOME}/.bashrc"
+    source_functions
+    run audit_git_env_overrides
+    assert_output --partial "No environment overrides"
+}
+
+@test "audit flags fish 'set -gx GIT_SSL_NO_VERIFY'" {
+    mkdir -p "${HOME}/.config/fish"
+    printf 'set -gx GIT_SSL_NO_VERIFY 1\n' > "${HOME}/.config/fish/config.fish"
+    source_functions
+    run audit_git_env_overrides
+    assert_output --partial "GIT_SSL_NO_VERIFY is set in"
+}
+
+@test "AddKeysToAgent ask is not treated as bounded" {
+    source_functions
+    run add_keys_value_is_bounded "ask"
+    assert_failure
+    run add_keys_value_is_bounded "1h30m"
+    assert_success
+}
+
+@test "apply removes safe.directory=* from the XDG global file" {
+    unset GIT_CONFIG_GLOBAL
+    git config --file "${HOME}/.gitconfig" user.name "Test User"
+    git config --file "${HOME}/.config/git/config" safe.directory '*'
+    source_functions
+    AUTO_YES=true
+    run apply_safe_directory_fix
+    assert_output --partial "Removed safe.directory = *"
+    run audit_safe_directory
+    refute_output --partial "disables ownership checks"
+}
+
+@test "advisor JSON-escapes the pasted secret" {
+    source_functions
+    run print_op_stdin_create NAME ""
+    assert_output --partial 'JSON-escape'
+}
+
+# ===========================================================================
+# SSH config: values with whitespace, and what counts as global scope
+# ===========================================================================
+
+@test "ssh directive value containing a space is written quoted" {
+    source_functions
+    local sock="${HOME}/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
+    append_ssh_directive "IdentityAgent" "$sock"
+
+    grep -qF "IdentityAgent \"${sock}\"" "${HOME}/.ssh/config"
+    run ssh -G -F "${HOME}/.ssh/config" example.com
+    assert_success
+    assert_output --partial "identityagent ${sock}"
+}
+
+@test "replacing an ssh directive keeps a value with a space quoted" {
+    source_functions
+    printf 'Host *\n    IdentityAgent /old/agent.sock\n' > "${HOME}/.ssh/config"
+    apply_single_ssh_directive "IdentityAgent" "${HOME}/Group Containers/agent.sock"
+
+    run ssh -G -F "${HOME}/.ssh/config" example.com
+    assert_success
+    assert_output --partial "identityagent ${HOME}/Group Containers/agent.sock"
+}
+
+@test "get_ssh_directive_value round-trips a quoted value with a space" {
+    source_functions
+    append_ssh_directive "IdentityAgent" "${HOME}/Group Containers/agent.sock"
+    run get_ssh_directive_value "IdentityAgent"
+    assert_output "${HOME}/Group Containers/agent.sock"
+}
+
+@test "strip_ssh_value: quoted value followed by trailing whitespace" {
+    source_functions
+    run strip_ssh_value '"/a b/agent.sock"   '
+    assert_output "/a b/agent.sock"
+}
+
+@test "strip_ssh_value: quoted value followed by a comment" {
+    source_functions
+    run strip_ssh_value '"/a b/agent.sock"   # vault agent'
+    assert_output "/a b/agent.sock"
+}
+
+@test "strip_ssh_value: unquoted value followed by a comment" {
+    source_functions
+    run strip_ssh_value 'accept-new   # trust on first use'
+    assert_output "accept-new"
+}
+
+@test "IdentityAgent written with ~ equals the same expanded socket (no mismatch warning)" {
+    source_functions
+    start_test_agent
+    ssh-keygen -q -t ed25519 -N '' -f "${HOME}/k"
+    ssh-add -q "${HOME}/k"
+    local pub
+    pub="$(cat "${HOME}/k.pub")"
+    ln -s "$SSH_AUTH_SOCK" "${HOME}/.bitwarden-ssh-agent.sock"
+    unset SSH_AUTH_SOCK
+    git config --global user.signingkey "key::${pub}"
+    printf 'Host *\n    IdentityAgent "~/.bitwarden-ssh-agent.sock"\n' > "${HOME}/.ssh/config"
+
+    AUTO_YES=true
+    run apply_identity_agent_offer
+    assert_success
+    refute_output --partial "IdentityAgent is set to"
+}
+
+@test "global ssh scope: Host * with an inline comment" {
+    source_functions
+    printf 'Host * # defaults\n    ForwardAgent yes\n' > "${HOME}/.ssh/config"
+    run get_ssh_directive_value "ForwardAgent"
+    assert_output "yes"
+}
+
+@test "global ssh scope: Host * with trailing whitespace" {
+    source_functions
+    printf 'Host * \t\n    ForwardAgent yes\n' > "${HOME}/.ssh/config"
+    run get_ssh_directive_value "ForwardAgent"
+    assert_output "yes"
+}
+
+@test "global ssh scope: quoted Host \"*\"" {
+    source_functions
+    printf 'Host "*"\n    ForwardAgent yes\n' > "${HOME}/.ssh/config"
+    run get_ssh_directive_value "ForwardAgent"
+    assert_output "yes"
+}
+
+@test "global ssh scope: Match all" {
+    source_functions
+    printf 'Match all\n    ForwardAgent yes\n' > "${HOME}/.ssh/config"
+    run get_ssh_directive_value "ForwardAgent"
+    assert_output "yes"
+}
+
+@test "global ssh scope: a pattern list that includes * is global" {
+    source_functions
+    printf 'Host github.com *\n    ForwardAgent yes\n' > "${HOME}/.ssh/config"
+    run get_ssh_directive_value "ForwardAgent"
+    assert_output "yes"
+}
+
+@test "host-specific ssh scope: a negated pattern list is not global" {
+    source_functions
+    printf 'Host * !bastion\n    ForwardAgent yes\n' > "${HOME}/.ssh/config"
+    run get_ssh_directive_value "ForwardAgent"
+    assert_output ""
+}
+
+@test "host-specific ssh scope: Match host is not global" {
+    source_functions
+    printf 'Match host example.com\n    ForwardAgent yes\n' > "${HOME}/.ssh/config"
+    run get_ssh_directive_value "ForwardAgent"
+    assert_output ""
+}
+
+@test "audit flags ForwardAgent yes under a commented Host * block" {
+    printf 'Host * # defaults\n    ForwardAgent yes\n' > "${HOME}/.ssh/config"
+    run bash "$SCRIPT" --audit
+    assert_output --partial "[WARN] SSH: ForwardAgent = yes globally"
+}
+
+@test "apply rewrites a directive inside a commented Host * block instead of appending a second block" {
+    printf 'Host * # defaults\n    StrictHostKeyChecking no\n' > "${HOME}/.ssh/config"
+    run bash "$SCRIPT" -y
+    assert_success
+
+    [ "$(grep -c '^Host ' "${HOME}/.ssh/config")" -eq 1 ]
+    run ssh -G -F "${HOME}/.ssh/config" example.com
+    assert_output --partial "stricthostkeychecking accept-new"
+}
+
+@test "apply appends into a trailing Match all block" {
+    source_functions
+    printf 'Host a\n    User x\nMatch all\n    User y\n' > "${HOME}/.ssh/config"
+    append_ssh_directive "HashKnownHosts" "yes"
+    [ "$(grep -c '^Host \*' "${HOME}/.ssh/config")" -eq 0 ]
+    run get_ssh_directive_value "HashKnownHosts"
+    assert_output "yes"
+}
+
+# ===========================================================================
+# Audit gate: nothing -y cannot fix may count as security tier
+# ===========================================================================
+
+@test "weak-algorithm ssh keys are hygiene findings and do not fail --audit" {
+    run bash "$SCRIPT" -y
+    assert_success
+    ssh-keygen -q -t ecdsa -N '' -f "${HOME}/throwaway"
+    cp "${HOME}/throwaway.pub" "${HOME}/.ssh/id_ecdsa.pub"
+
+    run bash "$SCRIPT" --audit
+    assert_success
+    assert_output --partial "id_ecdsa.pub (ECDSA"
+    assert_output --partial "security: 0"
+}
+
+@test "ssh key hygiene pins its own tier regardless of the previous section" {
+    source_functions
+    ssh-keygen -q -t ecdsa -N '' -f "${HOME}/throwaway"
+    cp "${HOME}/throwaway.pub" "${HOME}/.ssh/id_ecdsa.pub"
+    TIER_SECURITY_ISSUES=0
+    TIER_HYGIENE_ISSUES=0
+    set_tier security
+    audit_ssh_key_hygiene 2>/dev/null
+    [ "$TIER_SECURITY_ISSUES" -eq 0 ]
+    [ "$TIER_HYGIENE_ISSUES" -eq 1 ]
+}
+
+# ===========================================================================
+# -y never prompts
+# ===========================================================================
+
+@test "-y does not prompt for a missing identity" {
+    git config --global --unset user.name
+    git config --global --unset user.email
+
+    run bash "$SCRIPT" -y
+    assert_success
+    refute_output --partial "Enter your name"
+    refute_output --partial "Enter your email"
+    assert_output --partial "Skipping user.useConfigOnly"
+}
+
+@test "-y does not prompt for an allowed_signers email" {
+    git config --global --unset user.email
+    ssh-keygen -q -t ed25519 -N '' -f "${HOME}/.ssh/id_ed25519_signing"
+
+    run bash "$SCRIPT" -y
+    assert_success
+    refute_output --partial "Enter your email"
+}
+
+@test "identity guard sees an identity kept in the XDG config file" {
+    unset GIT_CONFIG_GLOBAL
+    rm -f "${HOME}/.gitconfig"
+    printf '[user]\n\tname = X\n\temail = x@example.com\n' > "${HOME}/.config/git/config"
+    printf '[init]\n\tdefaultBranch = main\n' > "${HOME}/.gitconfig"
+
+    run bash "$SCRIPT" -y
+    assert_success
+    refute_output --partial "Skipping user.useConfigOnly"
+    [ "$(git config --global --get user.useConfigOnly)" = "true" ]
+}
+
+# ===========================================================================
+# Multi-valued keys never abort the apply phase
+# ===========================================================================
+
+@test "apply keeps existing url rewrites and adds the http:// one" {
+    git config --global --add 'url.https://.insteadOf' 'git://'
+    git config --global --add 'url.https://.insteadOf' 'ftp://'
+
+    run bash "$SCRIPT" -y
+    assert_success
+
+    run git config --global --get-all 'url.https://.insteadOf'
+    assert_line "git://"
+    assert_line "ftp://"
+    assert_line "http://"
+}
+
+@test "audit accepts http:// among several url rewrites" {
+    source_functions
+    git config --global --add 'url.https://.insteadOf' 'http://'
+    git config --global --add 'url.https://.insteadOf' 'git://'
+    run audit_git_config
+    assert_output --partial '[OK]   url."https://".insteadOf includes http://'
+}
+
+@test "apply replaces a key that is set twice in the global file" {
+    git config --global --add pull.ff false
+    git config --global --add pull.ff true
+
+    run bash "$SCRIPT" -y
+    assert_success
+    run git config --global --get-all pull.ff
+    assert_output "only"
+}
+
+@test "apply unsets pull.rebase even when it is set twice" {
+    git config --global --add pull.rebase true
+    git config --global --add pull.rebase merges
+
+    run bash "$SCRIPT" -y
+    assert_success
+    run git config --global --get-all pull.rebase
+    assert_output ""
+}
+
+# ===========================================================================
+# Global gitignore: never overwrite, honour git's default location
+# ===========================================================================
+
+@test "apply never overwrites an existing default gitignore" {
+    printf 'my-personal-pattern\n' > "${HOME}/.config/git/ignore"
+
+    run bash "$SCRIPT" -y
+    assert_success
+
+    run cat "${HOME}/.config/git/ignore"
+    assert_line "my-personal-pattern"
+    assert_line ".env"
+    assert_line "*.pem"
+}
+
+@test "apply appends the secret patterns to a configured gitignore that lacks them" {
+    printf 'node_modules/\n' > "${HOME}/my-ignore"
+    git config --global core.excludesFile "${HOME}/my-ignore"
+
+    run bash "$SCRIPT" -y
+    assert_success
+
+    run cat "${HOME}/my-ignore"
+    assert_line "node_modules/"
+    assert_line "*.pem"
+    [ "$(git config --global core.excludesFile)" = "${HOME}/my-ignore" ]
+}
+
+@test "apply leaves a gitignore that already has the secret patterns untouched" {
+    printf '.env\n*.pem\n' > "${HOME}/.config/git/ignore"
+    local before
+    before="$(cat "${HOME}/.config/git/ignore")"
+
+    run bash "$SCRIPT" -y
+    assert_success
+    [ "$(cat "${HOME}/.config/git/ignore")" = "$before" ]
+}
+
+@test "audit accepts git's default gitignore location when core.excludesFile is unset" {
+    source_functions
+    printf '.env\n*.pem\n' > "${HOME}/.config/git/ignore"
+    run audit_global_gitignore
+    assert_output --partial "[OK]"
+    refute_output --partial "[MISS]"
+}
+
+@test "audit honours XDG_CONFIG_HOME for the default gitignore location" {
+    source_functions
+    export XDG_CONFIG_HOME="${HOME}/xdg"
+    mkdir -p "${XDG_CONFIG_HOME}/git"
+    printf '.env\n*.pem\n' > "${XDG_CONFIG_HOME}/git/ignore"
+    run audit_global_gitignore
+    assert_output --partial "[OK]"
+}
+
+@test "a user gitignore without secret patterns passes --audit after -y" {
+    printf 'node_modules/\n' > "${HOME}/.config/git/ignore"
+    run bash "$SCRIPT" -y
+    assert_success
+    run bash "$SCRIPT" --audit
+    assert_success
+}
+
+# ===========================================================================
+# Pre-push scan is scoped to the remote being pushed to
+# ===========================================================================
+
+# Build a repo with two remotes and one commit holding a gitleaks-detectable
+# secret on branch "feat". Leaves the cwd inside the repo.
+make_two_remote_repo_with_secret() {
+    source_functions
+    write_prepush_hook "${HOOKS_DIR}/pre-push" 2>/dev/null
+    git config --global core.hooksPath "~/.config/git/hooks"
+    git init -q --bare "${TEST_HOME}/private.git"
+    git init -q --bare "${TEST_HOME}/public.git"
+    mkdir -p "${TEST_HOME}/repo"
+    cd "${TEST_HOME}/repo"
+    git init -q
+    git remote add private "${TEST_HOME}/private.git"
+    git remote add public "${TEST_HOME}/public.git"
+    printf 'hello\n' > readme
+    git add readme
+    git commit -q --no-verify -m init
+    env SKIP_GITLEAKS=1 git push -q private HEAD:main
+    env SKIP_GITLEAKS=1 git push -q public HEAD:main
+    git checkout -q -b feat
+    printf 'aws_access_key_id = %s\n' "AKIAQYLPMN5HHHFPZAM2" > leak.txt # gitleaks:allow (fake fixture the hook must catch)
+    printf 'aws_secret_access_key = %s\n' "wJalrXUtnFEMI/K7MDENG/bPxRfiCYzEXAMPLEKEY" >> leak.txt
+    git add leak.txt
+    git commit -q --no-verify -m leak
+}
+
+@test "pre-push scans commits another remote already has" {
+    command -v gitleaks >/dev/null 2>&1 || skip "gitleaks not installed"
+    make_two_remote_repo_with_secret
+    env SKIP_GITLEAKS=1 git push -q private feat
+
+    run git push public feat
+    assert_failure
+    assert_output --partial "push blocked"
+}
+
+@test "pre-push skips commits the target remote already has" {
+    command -v gitleaks >/dev/null 2>&1 || skip "gitleaks not installed"
+    make_two_remote_repo_with_secret
+    env SKIP_GITLEAKS=1 git push -q public feat
+    git checkout -q -b feat2
+    printf 'more\n' >> readme
+    git commit -q --no-verify -am more
+
+    run git push public feat2
+    assert_success
+}
+
+@test "pre-push scans the whole branch when pushing to a bare URL" {
+    command -v gitleaks >/dev/null 2>&1 || skip "gitleaks not installed"
+    make_two_remote_repo_with_secret
+    env SKIP_GITLEAKS=1 git push -q private feat
+
+    run git push "${TEST_HOME}/public.git" feat
+    assert_failure
+    assert_output --partial "push blocked"
+}
+
+# ===========================================================================
+# Symlinked fixed-path files are read through (dotfile managers)
+# ===========================================================================
+
+@test "a clean symlinked gitconfig is not reported as holding credentials" {
+    unset GIT_CONFIG_GLOBAL
+    mv "${HOME}/.gitconfig" "${HOME}/dotfiles-gitconfig"
+    ln -s "${HOME}/dotfiles-gitconfig" "${HOME}/.gitconfig"
+
+    run bash "$SCRIPT" --audit
+    refute_output --partial "git config with embedded credentials"
+}
+
+@test "a symlinked gitconfig that does embed a credential is reported" {
+    unset GIT_CONFIG_GLOBAL
+    printf '[url "https://bot:s3cr3t@git.example.com/"]\n\tinsteadOf = https://git.example.com/\n' >> "${HOME}/.gitconfig"
+    mv "${HOME}/.gitconfig" "${HOME}/dotfiles-gitconfig"
+    ln -s "${HOME}/dotfiles-gitconfig" "${HOME}/.gitconfig"
+
+    run bash "$SCRIPT" --audit
+    assert_output --partial "git config with embedded credentials"
+    refute_output --partial "s3cr3t"
+}
+
+@test "secret inventory: symlinked credential file without a secret is not reported" {
+    source_functions
+    mkdir -p "${HOME}/.aws"
+    printf 'no secret here at all\n' > "${HOME}/realcreds"
+    ln -s "${HOME}/realcreds" "${HOME}/.aws/credentials"
+
+    run audit_secret_inventory
+    refute_output --partial "AWS static keys"
+}
+
+@test "secret inventory: symlinked credential file with a secret is reported, value never shown" {
+    source_functions
+    mkdir -p "${HOME}/.aws"
+    printf 'aws_secret_access_key=SENTINEL_LEAK_CHECK\n' > "${HOME}/realcreds"
+    ln -s "${HOME}/realcreds" "${HOME}/.aws/credentials"
+
+    run audit_secret_inventory
+    assert_output --partial "AWS static keys: ${HOME}/.aws/credentials"
+    refute_output --partial "SENTINEL_LEAK_CHECK"
+}
+
+@test "secret inventory: symlinked docker config with a credential store is not reported" {
+    source_functions
+    mkdir -p "${HOME}/.docker"
+    printf '{"credsStore":"osxkeychain"}\n' > "${HOME}/realdocker"
+    ln -s "${HOME}/realdocker" "${HOME}/.docker/config.json"
+
+    run audit_secret_inventory
+    refute_output --partial "Docker registry auth"
+}
+
+@test "permission check judges a symlink by its target and never queues it for chmod" {
+    source_functions
+    PLATFORM="$(host_platform)"
+    printf 'x\n' > "${HOME}/realfile"
+    chmod 644 "${HOME}/realfile"
+    ln -s "${HOME}/realfile" "${HOME}/linkfile"
+    SECRET_PERM_FLAGGED=()
+
+    secret_perm_check "${HOME}/linkfile" > "${HOME}/out" 2>&1
+    grep -q "mode 644" "${HOME}/out"
+    grep -q "symlink" "${HOME}/out"
+    [ "${#SECRET_PERM_FLAGGED[@]}" -eq 0 ]
+}
+
+@test "permission check is silent for a symlink whose target is already private" {
+    source_functions
+    PLATFORM="$(host_platform)"
+    printf 'x\n' > "${HOME}/realfile"
+    chmod 600 "${HOME}/realfile"
+    ln -s "${HOME}/realfile" "${HOME}/linkfile"
+
+    run secret_perm_check "${HOME}/linkfile"
+    assert_output ""
+}
+
+@test "a symlinked shell rc file is still scanned for git overrides" {
+    printf 'export GIT_SSL_NO_VERIFY=1\n' > "${HOME}/dotfiles-zshrc"
+    ln -s "${HOME}/dotfiles-zshrc" "${HOME}/.zshrc"
+
+    run bash "$SCRIPT" --audit
+    assert_output --partial "GIT_SSL_NO_VERIFY is set in ${HOME}/.zshrc"
+}
+
+# ===========================================================================
+# Dispatch stubs must stay executable
+# ===========================================================================
+
+@test "audit flags a dispatch stub that lost its executable bit" {
+    install_trust_gated_stubs
+    chmod -x "${HOOKS_DIR}/commit-msg"
+
+    run audit_global_hooks
+    assert_output --partial "1 dispatch stub(s) are not executable"
+    refute_output --partial "Trust-gated dispatch stubs present"
+}
+
+@test "apply restores the executable bit on one of our dispatch stubs" {
+    install_trust_gated_stubs
+    chmod -x "${HOOKS_DIR}/commit-msg"
+
+    AUTO_YES=true
+    apply_dispatch_hooks >/dev/null 2>&1
+    [ -x "${HOOKS_DIR}/commit-msg" ]
+}
+
+@test "apply leaves a user-managed non-executable hook alone" {
+    install_trust_gated_stubs
+    printf '#!/bin/sh\n# mine, parked\n' > "${HOOKS_DIR}/commit-msg"
+    chmod -x "${HOOKS_DIR}/commit-msg"
+
+    AUTO_YES=true
+    apply_dispatch_hooks >/dev/null 2>&1
+    [ ! -x "${HOOKS_DIR}/commit-msg" ]
+    grep -q 'mine, parked' "${HOOKS_DIR}/commit-msg"
+}
+
+# ===========================================================================
+# Path-valued settings: ~ and the expanded home directory are the same path
+# ===========================================================================
+
+@test "audit accepts core.hooksPath written as an absolute path" {
+    source_functions
+    git config --global core.hooksPath "${HOME}/.config/git/hooks"
+    run audit_git_setting "core.hooksPath" "~/.config/git/hooks"
+    assert_output --partial "[OK]"
+}
+
+@test "audit still rejects core.hooksPath pointing somewhere else" {
+    source_functions
+    git config --global core.hooksPath "${HOME}/elsewhere"
+    run audit_git_setting "core.hooksPath" "~/.config/git/hooks"
+    assert_output --partial "[WARN]"
+}
+
+@test "apply does not rewrite an equivalent absolute core.hooksPath" {
+    source_functions
+    git config --global core.hooksPath "${HOME}/.config/git/hooks"
+    run setting_needs_change "core.hooksPath" "~/.config/git/hooks"
+    assert_failure
+}
+
+# ===========================================================================
+# URL-scoped credential helpers follow git's empty-value reset rule
+# ===========================================================================
+
+@test "a URL-scoped plaintext helper cleared by a later empty value is not flagged" {
+    source_functions
+    git config --file "$GIT_CONFIG_SYSTEM" credential.https://github.com.helper store
+    git config --global --add credential.https://github.com.helper ""
+    git config --global --add credential.https://github.com.helper "!gh auth git-credential"
+
+    run audit_credential_helpers
+    refute_output --partial "INSECURE"
+    run effective_plaintext_helpers
+    assert_output ""
+}
+
+@test "a URL-scoped plaintext helper with no reset is still flagged" {
+    source_functions
+    git config --file "$GIT_CONFIG_SYSTEM" credential.https://github.com.helper store
+    git config --global --add credential.https://github.com.helper "!gh auth git-credential"
+
+    run audit_credential_helpers
+    assert_output --partial "credential.https://github.com.helper = store (system scope) (INSECURE"
+}
+
+@test "a reset for one URL does not clear another URL's plaintext helper" {
+    source_functions
+    git config --file "$GIT_CONFIG_SYSTEM" credential.https://gitlab.com.helper store
+    git config --global --add credential.https://github.com.helper ""
+
+    run effective_plaintext_helpers
+    assert_output --partial "credential.https://gitlab.com.helper"
+}
+
+# ===========================================================================
+# allowed_signers: principal and key are checked together
+# ===========================================================================
+
+@test "setup_allowed_signers adds the current email when the key is listed under another" {
+    source_functions
+    ssh-keygen -q -t ed25519 -N '' -f "${HOME}/.ssh/id_ed25519_signing"
+    SIGNING_PUB_PATH="${HOME}/.ssh/id_ed25519_signing.pub"
+    printf 'old@example.com %s\n' "$(cat "$SIGNING_PUB_PATH")" > "${HOME}/.config/git/allowed_signers"
+
+    setup_allowed_signers 2>/dev/null
+    grep -q '^old@example.com ' "${HOME}/.config/git/allowed_signers"
+    grep -q '^test@example.com ' "${HOME}/.config/git/allowed_signers"
+}
+
+@test "setup_allowed_signers recognises its entry among comma-separated principals" {
+    source_functions
+    ssh-keygen -q -t ed25519 -N '' -f "${HOME}/.ssh/id_ed25519_signing"
+    SIGNING_PUB_PATH="${HOME}/.ssh/id_ed25519_signing.pub"
+    printf 'old@example.com,test@example.com namespaces="git" %s\n' "$(cat "$SIGNING_PUB_PATH")" > "${HOME}/.config/git/allowed_signers"
+
+    setup_allowed_signers 2>/dev/null
+    [ "$(wc -l < "${HOME}/.config/git/allowed_signers" | tr -d ' ')" -eq 1 ]
+}
+
+@test "audit_signing warns when a file-based signing key is missing from allowed_signers" {
+    ssh-keygen -q -t ed25519 -N '' -f "${HOME}/.ssh/id_ed25519_signing"
+    git config --global user.signingkey "${HOME}/.ssh/id_ed25519_signing.pub"
+    source_functions
+
+    run audit_signing
+    assert_output --partial "not in allowed_signers"
+}
+
+@test "audit_signing accepts a file-based signing key present in allowed_signers" {
+    ssh-keygen -q -t ed25519 -N '' -f "${HOME}/.ssh/id_ed25519_signing"
+    git config --global user.signingkey "${HOME}/.ssh/id_ed25519_signing.pub"
+    printf 'test@example.com %s\n' "$(cat "${HOME}/.ssh/id_ed25519_signing.pub")" > "${HOME}/.config/git/allowed_signers"
+    source_functions
+
+    run audit_signing
+    assert_output --partial "present in allowed_signers"
+    refute_output --partial "not in allowed_signers"
+}
+
+@test "audit_signing checks the .pub next to a private-key signing path" {
+    ssh-keygen -q -t ed25519 -N '' -f "${HOME}/.ssh/id_ed25519_signing"
+    git config --global user.signingkey "${HOME}/.ssh/id_ed25519_signing"
+    printf 'test@example.com %s\n' "$(cat "${HOME}/.ssh/id_ed25519_signing.pub")" > "${HOME}/.config/git/allowed_signers"
+    source_functions
+
+    run audit_signing
+    assert_output --partial "present in allowed_signers"
+}
+
+@test "audit_signing sees a signing key kept in the XDG config file" {
+    unset GIT_CONFIG_GLOBAL
+    ssh-keygen -q -t ed25519 -N '' -f "${HOME}/.ssh/id_ed25519_signing"
+    printf '[user]\n\tsigningkey = %s\n' "${HOME}/.ssh/id_ed25519_signing.pub" > "${HOME}/.config/git/config"
+    source_functions
+
+    run audit_signing
+    refute_output --partial "no signing key configured"
+}
+
+@test "reset-signing removes an agent key from allowed_signers" {
+    ssh-keygen -q -t ed25519 -N '' -f "${HOME}/k1"
+    ssh-keygen -q -t ed25519 -N '' -f "${HOME}/k2"
+    local pub blob
+    pub="$(cat "${HOME}/k1.pub")"
+    blob="$(printf '%s' "$pub" | awk '{print $2}')"
+    git config --global user.signingkey "key::${pub}"
+    {
+        printf 'test@example.com %s\n' "$pub"
+        printf 'other@example.com %s\n' "$(cat "${HOME}/k2.pub")"
+    } > "${HOME}/.config/git/allowed_signers"
+
+    source_functions
+    AUTO_YES=true
+    run reset_signing
+    assert_success
+    run grep -cF "$blob" "${HOME}/.config/git/allowed_signers"
+    assert_output "0"
+    grep -q '^other@example.com ' "${HOME}/.config/git/allowed_signers"
+}
+
+@test "reset-signing clears a signing key kept in the XDG config file" {
+    unset GIT_CONFIG_GLOBAL
+    printf '[user]\n\tsigningkey = %s\n' "${HOME}/.ssh/nope.pub" > "${HOME}/.config/git/config"
+    source_functions
+    AUTO_YES=true
+
+    run reset_signing
+    assert_success
+    run git config --file "${HOME}/.config/git/config" --get user.signingkey
+    assert_failure
+}
+
+# ===========================================================================
+# Temp files are cleaned up, including on interruption
+# ===========================================================================
+
+@test "registered temp paths are removed by the cleanup handler" {
+    source_functions
+    local f d
+    f="$(mktemp "${HOME}/tmpfile.XXXXXX")"
+    d="$(mktemp -d "${HOME}/tmpdir.XXXXXX")"
+    touch "${d}/inner"
+    register_temp_path "$f"
+    register_temp_path "$d"
+
+    cleanup_temp_paths
+    [ ! -e "$f" ]
+    [ ! -e "$d" ]
+}
+
+@test "temp files are removed when the script is terminated" {
+    run bash -c '
+        eval "$(sed "s/^main \"\\\$@\"\$//" "$1")"
+        install_temp_cleanup
+        t="$(mktemp "${HOME}/victim.XXXXXX")"
+        register_temp_path "$t"
+        printf "%s\n" "$t"
+        kill -TERM $$
+        sleep 5
+    ' _ "$SCRIPT"
+    [ "$status" -eq 143 ]
+    [ -n "${lines[0]}" ]
+    [ ! -e "${lines[0]}" ]
+}
+
+@test "rewriting the ssh config leaves no temp file behind in ~/.ssh" {
+    source_functions
+    printf 'StrictHostKeyChecking no\n' > "${HOME}/.ssh/config"
+    apply_single_ssh_directive "StrictHostKeyChecking" "accept-new"
+    cleanup_temp_paths
+    [ "$(find "${HOME}/.ssh" -name 'config.*' | wc -l | tr -d ' ')" -eq 0 ]
+}
+
+# ===========================================================================
+# GIT_ALLOW_PROTOCOL is judged against an allowlist
+# ===========================================================================
+
+@test "audit flags GIT_ALLOW_PROTOCOL that re-enables file" {
+    source_functions
+    GIT_ALLOW_PROTOCOL="https:ssh:file" run audit_git_env_overrides
+    assert_output --partial "[WARN] GIT_ALLOW_PROTOCOL"
+    assert_output --partial "allows: file"
+}
+
+@test "audit flags GIT_ALLOW_PROTOCOL listing an unknown transport" {
+    source_functions
+    GIT_ALLOW_PROTOCOL="https:ftp" run audit_git_env_overrides
+    assert_output --partial "allows: ftp"
+}
+
+@test "audit accepts GIT_ALLOW_PROTOCOL limited to https and ssh" {
+    source_functions
+    GIT_ALLOW_PROTOCOL="https:ssh" run audit_git_env_overrides
+    assert_output --partial "[INFO] GIT_ALLOW_PROTOCOL"
+    refute_output --partial "[WARN]"
+}
+
+@test "backup includes the XDG config file under a relocated XDG_CONFIG_HOME" {
+    unset GIT_CONFIG_GLOBAL
+    export XDG_CONFIG_HOME="${HOME}/xdg"
+    mkdir -p "${XDG_CONFIG_HOME}/git"
+    printf '[alias]\n\tmarker-alias = status\n' > "${XDG_CONFIG_HOME}/git/config"
+    source_functions
+
+    backup_git_config 2>/dev/null
+    run grep -l 'marker-alias' "${HOME}/.config/git/"pre-harden-backup-*.txt
+    assert_success
+}
+
+# ===========================================================================
+# Private key file permissions
+# ===========================================================================
+
+@test "a group/other-readable private key is flagged and queued for chmod" {
+    source_functions
+    PLATFORM="$(host_platform)"
+    ssh-keygen -q -t ed25519 -N 'passphrase' -f "${HOME}/.ssh/id_ed25519"
+    chmod 644 "${HOME}/.ssh/id_ed25519"
+    SECRET_PERM_FLAGGED=()
+
+    audit_ssh_private_keys > "${HOME}/out" 2>&1
+    grep -q "${HOME}/.ssh/id_ed25519 is mode 644" "${HOME}/out"
+    [ "${SECRET_PERM_FLAGGED[0]}" = "${HOME}/.ssh/id_ed25519" ]
+}
+
+@test "an exposed key's permission note does not downgrade later private-key findings" {
+    source_functions
+    PLATFORM="$(host_platform)"
+    ssh-keygen -q -t ed25519 -N 'passphrase' -f "${HOME}/.ssh/a_encrypted"
+    chmod 644 "${HOME}/.ssh/a_encrypted"
+    ssh-keygen -q -t ed25519 -N '' -f "${HOME}/.ssh/b_plain"
+    TIER_SECURITY_ISSUES=0
+    TIER_HYGIENE_ISSUES=0
+
+    audit_ssh_private_keys >/dev/null 2>&1
+    [ "$TIER_SECURITY_ISSUES" -eq 1 ]   # the unencrypted key
+    [ "$TIER_HYGIENE_ISSUES" -eq 1 ]    # the 644 mode
+}
+
+@test "-y tightens a group/other-readable private key" {
+    ssh-keygen -q -t ed25519 -N 'passphrase' -f "${HOME}/.ssh/id_ed25519"
+    chmod 644 "${HOME}/.ssh/id_ed25519"
+
+    run bash "$SCRIPT" -y
+    assert_success
+    source_functions
+    PLATFORM="$(host_platform)"
+    run file_mode "${HOME}/.ssh/id_ed25519"
+    assert_output "600"
+}
+
+# ===========================================================================
+# Hook, SSH and git config paths writable by other users
+# ===========================================================================
+
+@test "mode_grants_others_write: world-writable is exposed" {
+    source_functions
+    run mode_grants_others_write 757 alice alice
+    assert_success
+}
+
+@test "mode_grants_others_write: group-writable under a shared group is exposed" {
+    source_functions
+    run mode_grants_others_write 775 staff alice
+    assert_success
+}
+
+@test "mode_grants_others_write: group-writable under the user's private group is fine" {
+    source_functions
+    run mode_grants_others_write 775 alice alice
+    assert_failure
+}
+
+@test "mode_grants_others_write: owner-only write is fine" {
+    source_functions
+    run mode_grants_others_write 755 staff alice
+    assert_failure
+}
+
+@test "audit fails when the global hooks directory is writable by other users" {
+    run bash "$SCRIPT" -y
+    assert_success
+    chmod 777 "${HOME}/.config/git/hooks"
+
+    run bash "$SCRIPT" --audit
+    assert_failure 2
+    assert_output --partial "${HOME}/.config/git/hooks is writable by other users"
+}
+
+@test "audit flags a hook script writable by other users" {
+    run bash "$SCRIPT" -y
+    assert_success
+    chmod 757 "${HOME}/.config/git/hooks/pre-commit"
+
+    run bash "$SCRIPT" --audit
+    assert_output --partial "${HOME}/.config/git/hooks/pre-commit is writable by other users"
+}
+
+@test "-y removes other users' write access and the audit passes again" {
+    run bash "$SCRIPT" -y
+    assert_success
+    chmod 777 "${HOME}/.config/git/hooks" "${HOME}/.ssh"
+
+    run bash "$SCRIPT" -y
+    assert_success
+    run bash "$SCRIPT" --audit
+    assert_success
+    source_functions
+    PLATFORM="$(host_platform)"
+    run file_mode "${HOME}/.config/git/hooks"
+    assert_output "755"
+}
+
+# ===========================================================================
+# Overrides that defeat managed controls
+# ===========================================================================
+
+@test "audit flags GIT_SSH_COMMAND that disables host key checking" {
+    source_functions
+    GIT_SSH_COMMAND='ssh -o StrictHostKeyChecking=no' run audit_git_env_overrides
+    assert_output --partial "[WARN] GIT_SSH_COMMAND disables SSH host key verification"
+}
+
+@test "audit flags GIT_SSH_COMMAND that discards known_hosts" {
+    source_functions
+    GIT_SSH_COMMAND='ssh -oUserKnownHostsFile=/dev/null' run audit_git_env_overrides
+    assert_output --partial "[WARN] GIT_SSH_COMMAND disables SSH host key verification"
+}
+
+@test "audit accepts a GIT_SSH_COMMAND that only selects a key" {
+    source_functions
+    GIT_SSH_COMMAND='ssh -i ~/.ssh/work_key' run audit_git_env_overrides
+    refute_output --partial "[WARN]"
+    assert_output --partial "No environment overrides"
+}
+
+@test "audit flags a host-key bypass in GIT_SSH_COMMAND exported from a shell rc file" {
+    source_functions
+    printf 'export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=no"\n' > "${HOME}/.zshrc"
+    run audit_git_env_overrides
+    assert_output --partial "GIT_SSH_COMMAND in ${HOME}/.zshrc disables SSH host key verification"
+}
+
+@test "audit ignores a harmless GIT_SSH_COMMAND in a shell rc file" {
+    source_functions
+    printf 'export GIT_SSH_COMMAND="ssh -i ~/.ssh/work_key"\n' > "${HOME}/.zshrc"
+    run audit_git_env_overrides
+    refute_output --partial "GIT_SSH_COMMAND"
+}
+
+@test "audit flags core.sshCommand that disables host key checking" {
+    source_functions
+    git config --global core.sshCommand 'ssh -o StrictHostKeyChecking=no'
+    run audit_git_config
+    assert_output --partial "[WARN] core.sshCommand disables SSH host key verification"
+}
+
+@test "audit says nothing about a core.sshCommand that keeps host key checking" {
+    source_functions
+    git config --global core.sshCommand 'ssh -i ~/.ssh/work_key'
+    run audit_git_config
+    refute_output --partial "core.sshCommand"
+}
+
+@test "audit flags injected config that turns off commit signing" {
+    source_functions
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0='commit.gpgsign' GIT_CONFIG_VALUE_0='false'
+    run audit_env_injected_config
+    assert_output --partial "GIT_CONFIG_KEY_0 overrides commit.gpgsign"
+}
+
+@test "audit flags injected config that swaps the allowed signers file" {
+    source_functions
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0='gpg.ssh.allowedSignersFile' GIT_CONFIG_VALUE_0='/tmp/x'
+    run audit_env_injected_config
+    assert_output --partial "GIT_CONFIG_KEY_0 overrides gpg.ssh.allowedSignersFile"
+}
+
+@test "audit says so when GIT_CONFIG_COUNT exceeds what it inspects" {
+    source_functions
+    GIT_CONFIG_COUNT=1001 run audit_env_injected_config
+    assert_output --partial "only the first 1000"
+}
+
+@test "audit flags a template directory that pre-trusts every new repository's hooks" {
+    source_functions
+    mkdir -p "${HOME}/tpl"
+    printf '[dev-harden]\n\ttrustLocalHooks = true\n' > "${HOME}/tpl/config"
+    git config --global init.templateDir "${HOME}/tpl"
+
+    run audit_global_hooks
+    assert_output --partial "pre-trusts the hooks of every repository"
+}
+
+@test "audit flags a pre-trusting template directory named by GIT_TEMPLATE_DIR" {
+    source_functions
+    mkdir -p "${HOME}/tpl"
+    printf '[dev-harden]\n\ttrustLocalHooks = true\n' > "${HOME}/tpl/config"
+
+    GIT_TEMPLATE_DIR="${HOME}/tpl" run audit_global_hooks
+    assert_output --partial "pre-trusts the hooks of every repository"
+}
+
+@test "audit accepts a template directory that does not touch hook trust" {
+    source_functions
+    mkdir -p "${HOME}/tpl/hooks"
+    printf '[core]\n\tautocrlf = input\n' > "${HOME}/tpl/config"
+    git config --global init.templateDir "${HOME}/tpl"
+
+    run audit_global_hooks
+    refute_output --partial "pre-trusts"
+}
+
+@test "audit reports an fsck override that switches off a .gitmodules check" {
+    source_functions
+    git config --global fetch.fsck.gitmodulesUrl ignore
+    run audit_git_config
+    assert_output --partial "[WARN] fetch.fsck.gitmodulesurl = ignore"
+}
+
+@test "audit does not report the common zeroPaddedFilemode fsck override" {
+    source_functions
+    git config --global fetch.fsck.zeroPaddedFilemode ignore
+    run audit_git_config
+    refute_output --partial "zeropaddedfilemode"
+}
+
+# ===========================================================================
+# Credentials in included git config files
+# ===========================================================================
+
+@test "embedded credentials in an included git config file are reported" {
+    source_functions
+    printf '[url "https://bot:s3cr3t@git.example.com/"]\n\tinsteadOf = https://git.example.com/\n' > "${HOME}/work.gitconfig"
+    git config --global include.path "${HOME}/work.gitconfig"
+
+    run audit_gitconfig_secrets
+    assert_output --partial "git config with embedded credentials"
+    assert_output --partial "${HOME}/work.gitconfig"
+    refute_output --partial "s3cr3t"
+}
+
+@test "embedded credentials in a conditionally included git config file are reported" {
+    source_functions
+    printf '[http]\n\textraHeader = Authorization: Bearer abc123\n' > "${HOME}/work.gitconfig"
+    git config --global 'includeIf.gitdir:~/work/.path' "~/work.gitconfig"
+
+    run audit_gitconfig_secrets
+    assert_output --partial "${HOME}/work.gitconfig"
+}
+
+@test "a relative include path resolves next to the including file" {
+    source_functions
+    printf '[url "https://bot:s3cr3t@git.example.com/"]\n\tinsteadOf = https://git.example.com/\n' > "${HOME}/rel.inc"
+    git config --global include.path "rel.inc"
+
+    run audit_gitconfig_secrets
+    assert_output --partial "${HOME}/rel.inc"
+}
+
+@test "a clean included git config file is not reported" {
+    source_functions
+    printf '[alias]\n\tst = status\n' > "${HOME}/work.gitconfig"
+    git config --global include.path "${HOME}/work.gitconfig"
+
+    run audit_gitconfig_secrets
+    assert_output ""
+}
+
+# ===========================================================================
+# Security-key signing on macOS needs a FIDO-capable ssh-keygen
+# ===========================================================================
+
+# A fake hardware-backed signing key pair (public half only matters here).
+make_fake_sk_signing_key() {
+    printf 'sk-ssh-ed25519@openssh.com AAAAFakeKey test\n' > "${HOME}/.ssh/id_ed25519_sk_signing.pub"
+    printf 'handle\n' > "${HOME}/.ssh/id_ed25519_sk_signing"
+    SIGNING_PUB_PATH="${HOME}/.ssh/id_ed25519_sk_signing.pub"
+}
+
+@test "enabling signing with a security key on macOS pins a FIDO-capable ssh-keygen" {
+    source_functions
+    PLATFORM=macos
+    AUTO_YES=true
+    macos_fido_keygen() { printf '%s' "/opt/fake/bin/ssh-keygen"; }
+    make_fake_sk_signing_key
+
+    enable_signing "$SIGNING_PUB_PATH" 2>/dev/null
+    [ "$(git config --global --get gpg.ssh.program)" = "/opt/fake/bin/ssh-keygen" ]
+}
+
+@test "enabling security-key signing keeps a signing program the user already chose" {
+    source_functions
+    PLATFORM=macos
+    AUTO_YES=true
+    macos_fido_keygen() { printf '%s' "/opt/fake/bin/ssh-keygen"; }
+    git config --global gpg.ssh.program "/Applications/1Password.app/Contents/MacOS/op-ssh-sign"
+    make_fake_sk_signing_key
+
+    enable_signing "$SIGNING_PUB_PATH" 2>/dev/null
+    [ "$(git config --global --get gpg.ssh.program)" = "/Applications/1Password.app/Contents/MacOS/op-ssh-sign" ]
+}
+
+@test "enabling signing with a software key does not pin a signing program" {
+    source_functions
+    PLATFORM=macos
+    AUTO_YES=true
+    macos_fido_keygen() { printf '%s' "/opt/fake/bin/ssh-keygen"; }
+    ssh-keygen -q -t ed25519 -N '' -f "${HOME}/.ssh/id_ed25519_signing"
+    SIGNING_PUB_PATH="${HOME}/.ssh/id_ed25519_signing.pub"
+
+    enable_signing "$SIGNING_PUB_PATH" 2>/dev/null
+    run git config --global --get gpg.ssh.program
+    assert_failure
+}
+
+@test "enabling security-key signing on linux does not pin a signing program" {
+    source_functions
+    PLATFORM=linux
+    AUTO_YES=true
+    make_fake_sk_signing_key
+
+    enable_signing "$SIGNING_PUB_PATH" 2>/dev/null
+    run git config --global --get gpg.ssh.program
+    assert_failure
+}
+
+@test "enabling security-key signing warns when no FIDO-capable ssh-keygen is installed" {
+    source_functions
+    PLATFORM=macos
+    AUTO_YES=true
+    macos_fido_keygen() { return 0; }
+    make_fake_sk_signing_key
+
+    run enable_signing "$SIGNING_PUB_PATH"
+    assert_output --partial "brew install openssh"
+}
+
+@test "audit flags a security-key signing key on macOS without a pinned signing program" {
+    source_functions
+    PLATFORM=macos
+    make_fake_sk_signing_key
+    git config --global user.signingkey "$SIGNING_PUB_PATH"
+    TIER_SECURITY_ISSUES=0
+    TIER_HYGIENE_ISSUES=0
+
+    audit_signing > "${HOME}/out" 2>&1
+    grep -q "gpg.ssh.program is not set" "${HOME}/out"
+    run audit_fido_signing_program "$SIGNING_PUB_PATH"
+    assert_output --partial "[WARN]"
+}
+
+@test "audit accepts a security-key signing key once gpg.ssh.program is set" {
+    source_functions
+    PLATFORM=macos
+    make_fake_sk_signing_key
+    git config --global gpg.ssh.program "/opt/homebrew/bin/ssh-keygen"
+
+    run audit_fido_signing_program "$SIGNING_PUB_PATH"
+    assert_output ""
+}
+
+@test "the signing smoke test runs the program git is configured to sign with" {
+    source_functions
+    make_fake_sk_signing_key
+    cat > "${HOME}/fake-keygen" <<'STUBEOF'
+#!/usr/bin/env bash
+printf 'called\n' >> "${HOME}/fake-keygen.log"
+exit 1
+STUBEOF
+    chmod +x "${HOME}/fake-keygen"
+    git config --global gpg.ssh.program "${HOME}/fake-keygen"
+    SIGNING_PRINCIPAL="test@example.com"
+    printf 'test@example.com %s\n' "$(cat "$SIGNING_PUB_PATH")" > "${HOME}/.config/git/allowed_signers"
+    AUTO_YES=false
+
+    verify_signing_setup "$SIGNING_PUB_PATH" >/dev/null 2>&1
+    [ -f "${HOME}/fake-keygen.log" ]
+}
+
+# ===========================================================================
+# Post-quantum readiness: key types
+# ===========================================================================
+
+# Write a crafted hybrid post-quantum public key. Real generation needs
+# OpenSSH 10.6+, which the container matrix does not have everywhere.
+make_fake_pq_pub() {
+    printf 'ssh-mldsa44-ed25519 AAAAfakepqblob%s pq@host\n' "${2:-}" > "$1"
+}
+
+# Pretend the ssh client does (or does not) know the hybrid signature type.
+stub_ssh_key_types() {
+    SSH_STUB_KEY_TYPES="$1"
+    ssh() {
+        if [[ "$1" == "-Q" && "$2" == "key" ]]; then
+            printf '%s\n' "$SSH_STUB_KEY_TYPES"
+            return 0
+        fi
+        return 1
+    }
+}
+
+@test "SSH key hygiene: a hybrid post-quantum key is OK and named post-quantum" {
+    source_functions
+    make_fake_pq_pub "${HOME}/.ssh/id_pq.pub"
+
+    run audit_ssh_key_hygiene
+    assert_output --partial "[OK]"
+    assert_output --partial "id_pq.pub (mldsa44-ed25519, post-quantum hybrid)"
+    refute_output --partial "unknown type"
+}
+
+@test "SSH key hygiene: ed25519 stays OK but is labelled classical" {
+    source_functions
+    ssh-keygen -t ed25519 -f "${HOME}/.ssh/test_ed25519" -N "" -q
+
+    run audit_ssh_key_hygiene
+    assert_output --partial "[OK]   SSH key test_ed25519.pub (ed25519 — classical, not post-quantum)"
+}
+
+@test "SSH key hygiene: a hardware-backed key stays OK but is labelled classical" {
+    source_functions
+    printf 'sk-ssh-ed25519@openssh.com AAAAfakeskblob hw@host\n' > "${HOME}/.ssh/id_sk.pub"
+
+    run audit_ssh_key_hygiene
+    assert_output --partial "[OK]   SSH key id_sk.pub (ed25519-sk, hardware-backed — classical, not post-quantum)"
+}
+
+@test "SSH key hygiene: classical-only keys get one note on what that means" {
+    source_functions
+    ssh-keygen -t ed25519 -f "${HOME}/.ssh/a" -N "" -q
+    ssh-keygen -t ed25519 -f "${HOME}/.ssh/b" -N "" -q
+
+    run audit_ssh_key_hygiene
+    [ "$(printf '%s\n' "$output" | grep -c 'cannot be forged retroactively')" -eq 1 ]
+}
+
+@test "SSH key hygiene: no classical note when every key is post-quantum" {
+    source_functions
+    make_fake_pq_pub "${HOME}/.ssh/id_pq.pub"
+
+    run audit_ssh_key_hygiene
+    refute_output --partial "cannot be forged retroactively"
+}
+
+@test "SSH key hygiene: RSA advice points at the hybrid type when the client has it" {
+    source_functions
+    stub_ssh_key_types $'ssh-ed25519\nssh-mldsa44-ed25519\nssh-rsa'
+    ssh-keygen -t rsa -b 2048 -f "${HOME}/.ssh/test_rsa" -N "" -q
+
+    run audit_ssh_key_hygiene
+    assert_output --partial "[WARN]"
+    assert_output --partial "ssh-keygen -t mldsa44-ed25519"
+    refute_output --partial "migrating to ed25519"
+}
+
+@test "SSH key hygiene: RSA advice falls back to ed25519 on a client without the hybrid type" {
+    source_functions
+    stub_ssh_key_types $'ssh-ed25519\nssh-rsa'
+    ssh-keygen -t rsa -b 2048 -f "${HOME}/.ssh/test_rsa" -N "" -q
+
+    run audit_ssh_key_hygiene
+    assert_output --partial "[WARN]"
+    assert_output --partial "migrate to ed25519 now"
+    assert_output --partial "OpenSSH 10.6+"
+}
+
+@test "ssh_supports_pq_signatures needs the exact final key type name" {
+    source_functions
+    # 10.4/10.5 shipped an experimental type under a vendor suffix: not enough.
+    stub_ssh_key_types $'ssh-ed25519\nssh-mldsa44-ed25519@openssh.com'
+    run ssh_supports_pq_signatures
+    assert_failure
+
+    stub_ssh_key_types $'ssh-ed25519\nssh-mldsa44-ed25519'
+    run ssh_supports_pq_signatures
+    assert_success
+}
+
+@test "a hybrid post-quantum key line counts as public key material" {
+    source_functions
+    run is_public_key_material "ssh-mldsa44-ed25519 AAAAfakepqblob pq@host"
+    assert_success
+}
+
+@test "list_modern_agent_keys keeps a hybrid post-quantum agent key" {
+    source_functions
+    list_ssh_agent_sockets() { printf 'test\t/nonexistent.sock\n'; }
+    agent_list_keys() { printf 'ssh-mldsa44-ed25519 AAAAfakepqblob pq@agent\n'; }
+
+    run list_modern_agent_keys
+    assert_success
+    assert_output --partial "ssh-mldsa44-ed25519 AAAAfakepqblob"
+}
+
+@test "list_signing_candidates: a hybrid post-quantum key is selectable, after hardware keys" {
+    source_functions
+    unset SSH_AUTH_SOCK SSH_AGENT_PID
+
+    ssh-keygen -t ed25519 -f "${HOME}/.ssh/id_ed25519" -C "soft@host" -N "" -q
+    make_fake_pq_pub "${HOME}/.ssh/id_pq.pub"
+    printf 'sk-ssh-ed25519@openssh.com AAAAfakeskblob hw@host\n' > "${HOME}/.ssh/id_ed25519_sk.pub"
+
+    run list_signing_candidates
+    assert_success
+    [[ "${lines[0]}" == *"sk-ssh-ed25519"* ]]
+    [[ "${lines[1]}" == *"ssh-mldsa44-ed25519 id_pq.pub"* ]]
+    [[ "${lines[2]}" == *"ssh-ed25519 id_ed25519.pub"* ]]
+}
+
+@test "list_signing_candidates: a hybrid post-quantum agent key is selectable" {
+    source_functions
+    list_ssh_agent_sockets() { printf 'test\t/nonexistent.sock\n'; }
+    agent_list_keys() { printf 'ssh-mldsa44-ed25519 AAAAfakepqblob pq@agent\n'; }
+
+    run list_signing_candidates
+    assert_success
+    assert_output --partial $'agent\t0\tssh-mldsa44-ed25519 AAAAfakepqblob pq@agent'
+}
+
+@test "detect_existing_keys finds a dedicated hybrid post-quantum signing key" {
+    source_functions
+    make_fake_pq_pub "${HOME}/.ssh/id_mldsa44_ed25519_signing.pub"
+
+    detect_existing_keys
+    [ "$SIGNING_KEY_FOUND" = true ]
+    [ "$SIGNING_PUB_PATH" = "${HOME}/.ssh/id_mldsa44_ed25519_signing.pub" ]
+}
+
+@test "detect_existing_keys accepts a hybrid post-quantum key named by IdentityFile" {
+    source_functions
+    mkdir -p "${HOME}/.ssh/custom"
+    make_fake_pq_pub "${HOME}/.ssh/custom/pq.pub"
+    printf 'IdentityFile ~/.ssh/custom/pq\n' > "${HOME}/.ssh/config"
+
+    detect_existing_keys
+    [ "$SIGNING_KEY_FOUND" = true ]
+    [ "$SIGNING_PUB_PATH" = "${HOME}/.ssh/custom/pq.pub" ]
+}
+
+@test "detect_existing_keys still prefers a hardware-backed signing key over a hybrid one" {
+    source_functions
+    make_fake_pq_pub "${HOME}/.ssh/id_mldsa44_ed25519_signing.pub"
+    make_fake_sk_signing_key
+
+    detect_existing_keys
+    [ "$SIGNING_PUB_PATH" = "${HOME}/.ssh/id_ed25519_sk_signing.pub" ]
+}
+
+@test "--reset-signing lists a dedicated hybrid post-quantum signing key for removal" {
+    source_functions
+    make_fake_pq_pub "${HOME}/.ssh/id_mldsa44_ed25519_signing.pub"
+    printf 'private\n' > "${HOME}/.ssh/id_mldsa44_ed25519_signing"
+    AUTO_YES=false
+
+    run reset_signing
+    assert_output --partial "id_mldsa44_ed25519_signing"
+}
+
+# ===========================================================================
+# Post-quantum readiness: generating a hybrid signing key
+# ===========================================================================
+
+@test "generate_ssh_key defaults to ed25519 under the dedicated signing name" {
+    source_functions
+    run_keygen_interactive() {
+        printf '%s\n' "$*" > "${HOME}/keygen.args"
+        printf 'ssh-ed25519 AAAAfake c\n' > "${HOME}/.ssh/id_ed25519_signing.pub"
+    }
+
+    generate_ssh_key 2>/dev/null
+    grep -q -- '-t ed25519 ' "${HOME}/keygen.args"
+    [ "$SIGNING_PUB_PATH" = "${HOME}/.ssh/id_ed25519_signing.pub" ]
+}
+
+@test "generate_ssh_key mldsa44-ed25519 asks ssh-keygen for the hybrid type" {
+    source_functions
+    run_keygen_interactive() {
+        printf '%s\n' "$*" > "${HOME}/keygen.args"
+        make_fake_pq_pub "${HOME}/.ssh/id_mldsa44_ed25519_signing.pub"
+    }
+
+    generate_ssh_key mldsa44-ed25519 2>/dev/null
+    grep -q -- '-t mldsa44-ed25519 ' "${HOME}/keygen.args"
+    [ "$SIGNING_KEY_FOUND" = true ]
+    [ "$SIGNING_PUB_PATH" = "${HOME}/.ssh/id_mldsa44_ed25519_signing.pub" ]
+}
+
+@test "the signing menu offers hybrid generation only when the client supports it" {
+    source_functions
+    stub_ssh_key_types $'ssh-ed25519\nssh-mldsa44-ed25519'
+    run print_signing_generation_options false
+    assert_output --partial "p) Generate a post-quantum hybrid (mldsa44-ed25519) SSH key"
+
+    stub_ssh_key_types 'ssh-ed25519'
+    run print_signing_generation_options false
+    refute_output --partial "p) Generate"
+    assert_output --partial "g) Generate a new ed25519 SSH key"
+}
+
+@test "the signing menu keeps recommending a hardware-backed key when none exists" {
+    source_functions
+    stub_ssh_key_types $'ssh-ed25519\nssh-mldsa44-ed25519'
+    run print_signing_generation_options false
+    assert_output --partial "(FIDO2/security key) — recommended; none found"
+}
+
+@test "forge registration warns that a hybrid post-quantum key may be rejected" {
+    source_functions
+    run print_forge_registration "ssh-mldsa44-ed25519 AAAAfakepqblob pq@host"
+    assert_output --partial "may not accept this key type yet"
+
+    run print_forge_registration "ssh-ed25519 AAAAfake c"
+    refute_output --partial "may not accept this key type yet"
+}
+
+@test "a hybrid signing key pins a capable ssh-keygen on macOS when Apple's cannot sign with it" {
+    source_functions
+    PLATFORM=macos
+    make_fake_pq_pub "${HOME}/.ssh/id_mldsa44_ed25519_signing.pub"
+    mkdir -p "${HOME}/bin"
+    printf '#!/bin/sh\n' > "${HOME}/bin/ssh-keygen"
+    chmod +x "${HOME}/bin/ssh-keygen"
+    PATH="${HOME}/bin:${PATH}"
+    ssh_binary_supports_pq_signatures() { [[ "$1" == "${HOME}/bin/ssh" ]]; }
+
+    pin_pq_signing_program "${HOME}/.ssh/id_mldsa44_ed25519_signing.pub" 2>/dev/null
+    [ "$(git config --global gpg.ssh.program)" = "${HOME}/bin/ssh-keygen" ]
+}
+
+@test "a hybrid signing key pins nothing when the system ssh-keygen can sign with it" {
+    source_functions
+    PLATFORM=macos
+    make_fake_pq_pub "${HOME}/.ssh/id_mldsa44_ed25519_signing.pub"
+    ssh_binary_supports_pq_signatures() { return 0; }
+
+    pin_pq_signing_program "${HOME}/.ssh/id_mldsa44_ed25519_signing.pub" 2>/dev/null
+    [ -z "$(git config --global gpg.ssh.program || true)" ]
+}
+
+@test "a hybrid signing key leaves a signing program the user already chose" {
+    source_functions
+    PLATFORM=macos
+    make_fake_pq_pub "${HOME}/.ssh/id_mldsa44_ed25519_signing.pub"
+    git config --global gpg.ssh.program "/custom/op-ssh-sign"
+    ssh_binary_supports_pq_signatures() { [[ "$1" != /usr/bin/ssh ]]; }
+
+    pin_pq_signing_program "${HOME}/.ssh/id_mldsa44_ed25519_signing.pub" 2>/dev/null
+    [ "$(git config --global gpg.ssh.program)" = "/custom/op-ssh-sign" ]
+}
+
+@test "audit flags a hybrid signing key on macOS that only a non-system ssh-keygen can use" {
+    source_functions
+    PLATFORM=macos
+    make_fake_pq_pub "${HOME}/.ssh/id_mldsa44_ed25519_signing.pub"
+    ssh_binary_supports_pq_signatures() { [[ "$1" != /usr/bin/ssh ]]; }
+    TIER_SECURITY_ISSUES=0
+    TIER_HYGIENE_ISSUES=0
+
+    audit_pq_signing_program "${HOME}/.ssh/id_mldsa44_ed25519_signing.pub" 2>/dev/null
+    [ "$TIER_HYGIENE_ISSUES" -eq 1 ]
+    [ "$TIER_SECURITY_ISSUES" -eq 0 ]
+}
+
+# ===========================================================================
+# Post-quantum readiness: SSH key exchange
+# ===========================================================================
+
+readonly KEX_MODERN_SUPPORTED=$'mlkem768x25519-sha256\nsntrup761x25519-sha512\nsntrup761x25519-sha512@openssh.com\ncurve25519-sha256\necdh-sha2-nistp256'
+readonly KEX_MODERN_DEFAULT='mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256,ecdh-sha2-nistp256'
+# OpenSSH 8.5-8.9: the hybrid exchange exists but is not offered by default.
+readonly KEX_OLD_SUPPORTED=$'sntrup761x25519-sha512@openssh.com\ncurve25519-sha256\necdh-sha2-nistp256'
+readonly KEX_CLASSICAL_DEFAULT='curve25519-sha256,ecdh-sha2-nistp256'
+
+# Fake ssh client. $1 lists the key exchanges it supports (ssh -Q kex), $2 is
+# its built-in KexAlgorithms default. "ssh -G" resolves a KexAlgorithms line
+# from the sandbox config the way ssh does, including the "^" (prepend) form.
+stub_ssh_kex() {
+    SSH_STUB_KEX_SUPPORTED="$1"
+    SSH_STUB_KEX_DEFAULT="$2"
+    ssh() {
+        local line=""
+        case " $* " in
+            " -Q kex ")
+                printf '%s\n' "$SSH_STUB_KEX_SUPPORTED"
+                ;;
+            *" -G "*)
+                if [[ -f "${HOME}/.ssh/config" ]]; then
+                    line="$(sed -n 's/^[[:space:]]*KexAlgorithms[[:space:]]*//p' "${HOME}/.ssh/config" | head -1)"
+                fi
+                case "$line" in
+                    "")  printf 'kexalgorithms %s\n' "$SSH_STUB_KEX_DEFAULT" ;;
+                    ^*)  printf 'kexalgorithms %s,%s\n' "${line#^}" "$SSH_STUB_KEX_DEFAULT" ;;
+                    *)   printf 'kexalgorithms %s\n' "$line" ;;
+                esac
+                printf 'warnweakcrypto %s\n' "${SSH_STUB_WARN_WEAK:-yes}"
+                ;;
+            *) return 1 ;;
+        esac
+    }
+}
+
+reset_tiers() {
+    TIER_SECURITY_ISSUES=0
+    TIER_HYGIENE_ISSUES=0
+    TIER_PREFERENCE_ISSUES=0
+    set_tier security
+}
+
+# True when the ssh client on this machine can do a post-quantum key exchange.
+real_ssh_has_pq_kex() {
+    ssh -Q kex 2>/dev/null | grep -qE '^(mlkem|sntrup)'
+}
+
+@test "kex_list_state classifies a KexAlgorithms list" {
+    source_functions
+    run kex_list_state "mlkem768x25519-sha256,sntrup761x25519-sha512"
+    assert_output "pq-only"
+    run kex_list_state "mlkem768x25519-sha256,curve25519-sha256"
+    assert_output "pq-first"
+    run kex_list_state "curve25519-sha256,mlkem768x25519-sha256"
+    assert_output "classical-first"
+    run kex_list_state "curve25519-sha256,diffie-hellman-group14-sha256"
+    assert_output "no-pq"
+}
+
+@test "ssh_client_pq_kex lists the supported hybrid exchanges, ML-KEM first" {
+    source_functions
+    stub_ssh_kex $'curve25519-sha256\nsntrup761x25519-sha512\nmlkem768x25519-sha256' "$KEX_MODERN_DEFAULT"
+    run ssh_client_pq_kex
+    assert_output $'mlkem768x25519-sha256\nsntrup761x25519-sha512'
+}
+
+@test "kex audit: post-quantum first with a classical fallback is OK" {
+    source_functions
+    stub_ssh_kex "$KEX_MODERN_SUPPORTED" "$KEX_MODERN_DEFAULT"
+    reset_tiers
+
+    run audit_ssh_kex
+    assert_output --partial "[OK]   SSH: post-quantum key exchange preferred (mlkem768x25519-sha256)"
+    assert_output --partial "classical fallback"
+    refute_output --partial "[WARN]"
+}
+
+@test "kex audit: a post-quantum-only list is reported as enforced" {
+    source_functions
+    stub_ssh_kex "$KEX_MODERN_SUPPORTED" "$KEX_MODERN_DEFAULT"
+    printf 'KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512\n' > "${HOME}/.ssh/config"
+
+    run audit_ssh_kex
+    assert_output --partial "[OK]   SSH: post-quantum key exchange enforced"
+}
+
+@test "kex audit: a client that supports but does not offer it is a security finding" {
+    source_functions
+    stub_ssh_kex "$KEX_OLD_SUPPORTED" "$KEX_CLASSICAL_DEFAULT"
+    reset_tiers
+
+    audit_ssh_kex 2>"${HOME}/out"
+    grep -q "no post-quantum key exchange is offered" "${HOME}/out"
+    grep -q "sntrup761x25519-sha512@openssh.com" "${HOME}/out"
+    [ "$TIER_SECURITY_ISSUES" -eq 1 ]
+}
+
+@test "kex audit: a classical pin in the config is a security finding" {
+    source_functions
+    stub_ssh_kex "$KEX_MODERN_SUPPORTED" "$KEX_MODERN_DEFAULT"
+    printf 'KexAlgorithms curve25519-sha256\n' > "${HOME}/.ssh/config"
+    reset_tiers
+
+    audit_ssh_kex 2>"${HOME}/out"
+    grep -q "no post-quantum key exchange is offered" "${HOME}/out"
+    [ "$TIER_SECURITY_ISSUES" -eq 1 ]
+}
+
+@test "kex audit: classical preferred over post-quantum is a security finding" {
+    source_functions
+    stub_ssh_kex "$KEX_MODERN_SUPPORTED" "$KEX_MODERN_DEFAULT"
+    printf 'KexAlgorithms curve25519-sha256,mlkem768x25519-sha256\n' > "${HOME}/.ssh/config"
+    reset_tiers
+
+    audit_ssh_kex 2>"${HOME}/out"
+    grep -q "prefers classical curve25519-sha256" "${HOME}/out"
+    [ "$TIER_SECURITY_ISSUES" -eq 1 ]
+}
+
+@test "kex audit: a client with no post-quantum key exchange is hygiene, not a failed gate" {
+    source_functions
+    stub_ssh_kex $'curve25519-sha256\necdh-sha2-nistp256' "$KEX_CLASSICAL_DEFAULT"
+    OPENSSH_VERSION="8.4"
+    reset_tiers
+
+    audit_ssh_kex 2>"${HOME}/out"
+    grep -q "OpenSSH 8.4 has no post-quantum key exchange" "${HOME}/out"
+    grep -q "upgrade to OpenSSH 9.0 or newer" "${HOME}/out"
+    [ "$TIER_SECURITY_ISSUES" -eq 0 ]
+    [ "$TIER_HYGIENE_ISSUES" -eq 1 ]
+}
+
+@test "kex audit: says so when the effective configuration cannot be read" {
+    source_functions
+    stub_ssh_kex "$KEX_MODERN_SUPPORTED" ""
+    reset_tiers
+
+    run audit_ssh_kex
+    assert_output --partial "[INFO]"
+    assert_output --partial "not checked"
+    refute_output --partial "[WARN]"
+    refute_output --partial "[OK]"
+}
+
+@test "kex audit: a global WarnWeakCrypto no is a hygiene finding" {
+    source_functions
+    stub_ssh_kex "$KEX_MODERN_SUPPORTED" "$KEX_MODERN_DEFAULT"
+    SSH_STUB_WARN_WEAK=no
+    reset_tiers
+
+    audit_ssh_kex 2>"${HOME}/out"
+    grep -q "WarnWeakCrypto" "${HOME}/out"
+    [ "$TIER_SECURITY_ISSUES" -eq 0 ]
+    [ "$TIER_HYGIENE_ISSUES" -eq 1 ]
+}
+
+@test "kex audit: names the hosts pinned to classical-only key exchange" {
+    source_functions
+    stub_ssh_kex "$KEX_MODERN_SUPPORTED" "$KEX_MODERN_DEFAULT"
+    cat > "${HOME}/.ssh/config" <<'CFG'
+Host ssh.dev.azure.com legacy
+    KexAlgorithms diffie-hellman-group14-sha256
+Host modern.example
+    KexAlgorithms mlkem768x25519-sha256
+CFG
+
+    run audit_ssh_kex
+    assert_output --partial "[INFO] SSH: classical key exchange is pinned for: ssh.dev.azure.com legacy"
+    refute_output --partial "modern.example"
+}
+
+@test "kex audit runs even when there is no ssh config" {
+    source_functions
+    stub_ssh_kex "$KEX_MODERN_SUPPORTED" "$KEX_MODERN_DEFAULT"
+    rm -f "${HOME}/.ssh/config"
+
+    run audit_ssh_config
+    assert_output --partial "post-quantum key exchange preferred"
+}
+
+@test "--audit reports a classical KexAlgorithms pin with the real ssh client" {
+    real_ssh_has_pq_kex || skip "this ssh client has no post-quantum key exchange"
+    run bash "$SCRIPT" -y
+    assert_success
+    printf 'KexAlgorithms curve25519-sha256\n%s' "$(cat "${HOME}/.ssh/config")" > "${HOME}/.ssh/config"
+
+    run bash "$SCRIPT" --audit
+    assert_failure 2
+    assert_output --partial "no post-quantum key exchange is offered"
+}
+
+@test "-y puts post-quantum key exchange first and keeps the user's classical list" {
+    real_ssh_has_pq_kex || skip "this ssh client has no post-quantum key exchange"
+    printf 'KexAlgorithms curve25519-sha256,ecdh-sha2-nistp256\n' > "${HOME}/.ssh/config"
+
+    run bash "$SCRIPT" -y
+    assert_success
+    local line
+    line="$(grep -i '^KexAlgorithms' "${HOME}/.ssh/config")"
+    [[ "$line" =~ ^KexAlgorithms\ (mlkem|sntrup) ]]
+    [[ "$line" == *",curve25519-sha256,ecdh-sha2-nistp256" ]]
+
+    run bash "$SCRIPT" --audit
+    assert_success
+    assert_output --partial "post-quantum key exchange preferred"
+}
+
+@test "kex apply: a client that does not offer it by default gets the prepend form" {
+    source_functions
+    stub_ssh_kex "$KEX_OLD_SUPPORTED" "$KEX_CLASSICAL_DEFAULT"
+    : > "${HOME}/.ssh/config"
+    AUTO_YES=true
+
+    run apply_ssh_kex
+    grep -qx 'KexAlgorithms ^sntrup761x25519-sha512@openssh.com' "${HOME}/.ssh/config"
+    refute_output --partial "[WARN]"
+}
+
+@test "kex apply: -y never enforces post-quantum-only key exchange" {
+    source_functions
+    stub_ssh_kex "$KEX_MODERN_SUPPORTED" "$KEX_MODERN_DEFAULT"
+    : > "${HOME}/.ssh/config"
+    AUTO_YES=true
+
+    run apply_ssh_kex
+    assert_output --partial "never applied by -y"
+    ! grep -qi 'KexAlgorithms' "${HOME}/.ssh/config"
+}
+
+@test "kex apply: post-quantum-only is declined by default" {
+    source_functions
+    stub_ssh_kex "$KEX_MODERN_SUPPORTED" "$KEX_MODERN_DEFAULT"
+    : > "${HOME}/.ssh/config"
+    AUTO_YES=false
+
+    # No terminal: the prompt falls back to its default, which must be No.
+    run apply_ssh_kex
+    ! grep -qi 'KexAlgorithms' "${HOME}/.ssh/config"
+}
+
+@test "kex apply: accepting the prompt writes a post-quantum-only list" {
+    source_functions
+    stub_ssh_kex "$KEX_MODERN_SUPPORTED" "$KEX_MODERN_DEFAULT"
+    : > "${HOME}/.ssh/config"
+    AUTO_YES=false
+    prompt_yn() { return 0; }
+
+    run apply_ssh_kex
+    grep -qx 'KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com' "${HOME}/.ssh/config"
+    assert_output --partial "ssh.dev.azure.com"
+}
+
+@test "kex apply: nothing is written for a client without post-quantum key exchange" {
+    source_functions
+    stub_ssh_kex $'curve25519-sha256' "$KEX_CLASSICAL_DEFAULT"
+    : > "${HOME}/.ssh/config"
+    AUTO_YES=true
+
+    run apply_ssh_kex
+    assert_output ""
+    [ ! -s "${HOME}/.ssh/config" ]
+}
+
+@test "kex apply: warns when the setting cannot take effect" {
+    source_functions
+    stub_ssh_kex "$KEX_MODERN_SUPPORTED" "$KEX_MODERN_DEFAULT"
+    # A pin in a file dev-harden does not edit: ssh keeps reporting it.
+    ssh() {
+        case " $* " in
+            " -Q kex ") printf '%s\n' "$SSH_STUB_KEX_SUPPORTED" ;;
+            *" -G "*)   printf 'kexalgorithms curve25519-sha256\n' ;;
+            *) return 1 ;;
+        esac
+    }
+    : > "${HOME}/.ssh/config"
+    AUTO_YES=true
+
+    run apply_ssh_kex
+    assert_output --partial "[WARN]"
+    assert_output --partial "does not edit"
+}
+
+@test "effective ssh config: read the way ssh reads it when HOME is the account home" {
+    source_functions
+    ssh() {
+        printf '%s\n' "$*" >> "${HOME}/ssh.calls"
+        case " $* " in
+            *" -F /dev/null -G "*) printf 'userknownhostsfile %s/.ssh/known_hosts %s/.ssh/known_hosts2\n' "$HOME" "$HOME" ;;
+            *" -G "*) printf 'kexalgorithms from-user-and-system-config\n' ;;
+        esac
+    }
+
+    run ssh_effective_config
+    assert_output "kexalgorithms from-user-and-system-config"
+    [ "$(tail -1 "${HOME}/ssh.calls")" = "-G dev-harden-probe.invalid" ]
+}
+
+@test "effective ssh config: names the managed file when ssh would read another home" {
+    source_functions
+    : > "${HOME}/.ssh/config"
+    ssh() {
+        printf '%s\n' "$*" >> "${HOME}/ssh.calls"
+        case " $* " in
+            *" -F /dev/null -G "*) printf 'userknownhostsfile /somewhere/else/.ssh/known_hosts\n' ;;
+        esac
+    }
+
+    run ssh_effective_config
+    [ "$(tail -1 "${HOME}/ssh.calls")" = "-F ${HOME}/.ssh/config -G dev-harden-probe.invalid" ]
+}
+
+# ===========================================================================
+# Post-quantum readiness: git over HTTPS
+# ===========================================================================
+
+@test "parse_curl_tls_backend finds the TLS library in a curl version line" {
+    source_functions
+    run parse_curl_tls_backend "curl 8.7.1 (x86_64-apple-darwin26.0) libcurl/8.7.1 (SecureTransport) LibreSSL/3.3.6 zlib/1.2.12 nghttp2/1.69.0"
+    assert_output "LibreSSL/3.3.6"
+    run parse_curl_tls_backend "curl 8.23.0 (aarch64-apple-darwin25.6.0) libcurl/8.23.0 OpenSSL/4.0.3 zlib/1.2.12 brotli/1.2.1"
+    assert_output "OpenSSL/4.0.3"
+    run parse_curl_tls_backend "curl 7.88.1 (x86_64-pc-linux-gnu) libcurl/7.88.1 GnuTLS/3.7.9 zlib/1.2.13"
+    assert_output "GnuTLS/3.7.9"
+    run parse_curl_tls_backend "curl 8.5.0 (x86_64-pc-linux-gnu) libcurl/8.5.0 zlib/1.3"
+    assert_output ""
+}
+
+@test "tls_backend_pq_capable: OpenSSL needs 3.5 for hybrid key exchange" {
+    source_functions
+    run tls_backend_pq_capable "OpenSSL/3.5.0"
+    assert_output "yes"
+    run tls_backend_pq_capable "OpenSSL/4.0.3"
+    assert_output "yes"
+    run tls_backend_pq_capable "OpenSSL/3.0.13"
+    assert_output "no"
+    run tls_backend_pq_capable "OpenSSL/1.1.1w"
+    assert_output "no"
+}
+
+@test "tls_backend_pq_capable: Apple's LibreSSL cannot, unknown libraries are not guessed" {
+    source_functions
+    run tls_backend_pq_capable "LibreSSL/3.3.6"
+    assert_output "no"
+    run tls_backend_pq_capable "GnuTLS/3.8.9"
+    assert_output "unknown"
+    run tls_backend_pq_capable ""
+    assert_output "unknown"
+}
+
+@test "linked_libcurl reads the libcurl path from otool and ldd output" {
+    source_functions
+    run libcurl_path_from $'/x/git-remote-https:\n\t/usr/lib/libcurl.4.dylib (compatibility version 7.0.0, current version 9.0.0)\n\t/usr/lib/libz.1.dylib (compatibility version 1.0.0)'
+    assert_output "/usr/lib/libcurl.4.dylib"
+    run libcurl_path_from $'\tlibz.so.1 => /lib/x86_64-linux-gnu/libz.so.1 (0x1)\n\tlibcurl-gnutls.so.4 => /lib/x86_64-linux-gnu/libcurl-gnutls.so.4 (0x00007f)'
+    assert_output "/lib/x86_64-linux-gnu/libcurl-gnutls.so.4"
+    run libcurl_path_from $'\tlibz.so.1 => /lib/libz.so.1 (0x1)'
+    assert_output ""
+}
+
+@test "https audit: a TLS library without hybrid key exchange is an advisory, not a finding" {
+    source_functions
+    git_https_tls_backend() { printf 'LibreSSL/3.3.6'; }
+    reset_tiers
+    AUDIT_WARN=0
+
+    audit_https_pq 2>"${HOME}/out"
+    grep -q "\[INFO\] git over HTTPS: LibreSSL/3.3.6 cannot do post-quantum key exchange" "${HOME}/out"
+    grep -q "SSH remotes" "${HOME}/out"
+    [ "$AUDIT_WARN" -eq 0 ]
+    [ "$TIER_SECURITY_ISSUES" -eq 0 ]
+    [ "$TIER_HYGIENE_ISSUES" -eq 0 ]
+}
+
+@test "https audit: a capable TLS library is OK and says the server decides" {
+    source_functions
+    git_https_tls_backend() { printf 'OpenSSL/3.5.2'; }
+
+    run audit_https_pq
+    assert_output --partial "[OK]   git over HTTPS: OpenSSL/3.5.2 can do post-quantum key exchange"
+    assert_output --partial "depends on the server"
+}
+
+@test "https audit: an undetermined TLS library is reported as such" {
+    source_functions
+    git_https_tls_backend() { :; }
+
+    run audit_https_pq
+    assert_output --partial "[INFO] git over HTTPS: could not tell"
+    refute_output --partial "[OK]"
+}
+
+@test "--audit includes the git over HTTPS post-quantum line" {
+    run bash "$SCRIPT" --audit
+    assert_output --partial "git over HTTPS:"
 }
