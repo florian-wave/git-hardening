@@ -14,11 +14,32 @@ readonly VERSION="1.0.0"
 readonly BACKUP_DIR="${HOME}/.config/git"
 readonly HOOKS_DIR="${HOME}/.config/git/hooks"
 readonly ALLOWED_SIGNERS_FILE="${HOME}/.config/git/allowed_signers"
+readonly REVOKED_SIGNERS_FILE="${HOME}/.config/git/revoked_signers"
 readonly GLOBAL_GITIGNORE="${HOME}/.config/git/ignore"
 readonly SSH_DIR="${HOME}/.ssh"
 readonly SSH_CONFIG="${SSH_DIR}/config"
 
-readonly PUBKEY_ALGO_LIST="ssh-ed25519,sk-ssh-ed25519@openssh.com,ecdsa-sha2-nistp256,sk-ecdsa-sha2-nistp256@openssh.com"
+# Lifetime applied via AddKeysToAgent so a key loaded from a file leaves the
+# agent after a working day instead of staying until the agent exits. Needs
+# OpenSSH >= 8.2 (time-interval form); older clients fall back to "yes".
+readonly SSH_AGENT_KEY_LIFETIME="8h"
+
+# The hybrid post-quantum signature key type OpenSSH 10.6 enabled (ML-DSA-44
+# combined with Ed25519): its name in a public key, and its ssh-keygen -t name.
+readonly PQ_SIGNATURE_KEY_TYPE="ssh-mldsa44-ed25519"
+readonly PQ_SIGNATURE_KEYGEN_TYPE="${PQ_SIGNATURE_KEY_TYPE#ssh-}"
+
+# Hybrid post-quantum key exchanges dev-harden asks ssh for, best first:
+# ML-KEM-768 with X25519 (OpenSSH 9.9+), then sntrup761 with X25519 under its
+# standard name (9.0+) and its original vendor name (8.5+).
+readonly PQ_KEX_PREFERENCE=(
+    "mlkem768x25519-sha256"
+    "sntrup761x25519-sha512"
+    "sntrup761x25519-sha512@openssh.com"
+)
+
+# A host name no real Host block matches, so "ssh -G" resolves global scope.
+readonly SSH_PROBE_HOST="dev-harden-probe.invalid"
 
 # Generic secret-assignment heuristic (v0.8 FR1). Catches FOO_TOKEN=…,
 # export API_KEY=… style assignments in shell rc files. Hygiene-tier only.
@@ -29,14 +50,25 @@ readonly PUBKEY_ALGO_LIST="ssh-ed25519,sk-ssh-ed25519@openssh.com,ecdsa-sha2-nis
 readonly SECRET_ASSIGN_ERE="(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIALS?)[[:space:]]*[:=][[:space:]]*[\"']?[^[:space:]\"'\$]"
 
 # Client-side hooks that get a dispatch stub when core.hooksPath is redirected,
-# so repo-local hooks (.git/hooks/) keep working. pre-commit is handled
-# separately (gitleaks + dispatch combined).
+# so repo-local hooks keep working in repositories that opt in. pre-commit and
+# pre-push are handled separately (gitleaks scan + dispatch combined).
 readonly DISPATCH_HOOK_NAMES=(
     applypatch-msg pre-applypatch post-applypatch
     pre-merge-commit prepare-commit-msg commit-msg post-commit
-    pre-rebase post-checkout post-merge pre-push post-rewrite
+    pre-rebase post-checkout post-merge post-rewrite
     pre-auto-gc sendemail-validate post-index-change
 )
+
+# Repository-LOCAL config key that opts a repository into running its own
+# hooks through the dispatch stubs. Clone never transfers local config, so a
+# hook planted in a git dir (e.g. by a clone-time file-write CVE) stays inert
+# until the user runs `git config dev-harden.trustLocalHooks true` in that repo.
+readonly HOOK_TRUST_KEY="dev-harden.trustLocalHooks"
+
+# Marker written into every hook this script installs. Used to tell our hooks
+# (safe to upgrade in place) from user-managed ones (never touched). The ERE
+# also matches hooks from releases published under the old git-harden.sh name.
+readonly HOOK_OWNER_ERE="Installed by (dev|git)-harden\\.sh"
 
 # Color codes (empty if not a terminal)
 if [[ -t 2 ]]; then
@@ -66,7 +98,7 @@ PLATFORM=""
 # Meaning: scan files whose parent directory is at most this many levels below
 # $HOME (find -maxdepth is SCAN_DEPTH+1). Validated as a string before any
 # arithmetic by parse_args (FR5).
-SCAN_DEPTH=2
+SCAN_DEPTH=4
 
 # Files flagged group/other-readable by the FR3 permission audit during the
 # secret inventory. Populated by secret_perm_check; the apply phase offers a
@@ -81,6 +113,14 @@ SECRET_PERM_FLAGGED=()
 # re-run does not accumulate stale findings. The path is the absolute file path
 # (or directory, for the GPG-keys finding) of the credential.
 SECRET_FINDINGS=()
+
+# Hook, SSH and git config paths other users can write to, collected during
+# the audit and offered for `chmod go-w` in the apply phase.
+WRITE_EXPOSED=()
+
+# Temp files and directories to remove when the script exits, however it
+# exits (see install_temp_cleanup).
+TEMP_PATHS=()
 
 # Audit counters
 AUDIT_OK=0
@@ -105,11 +145,8 @@ SIGNING_PUB_PATH=""
 # Principal (email) written to allowed_signers — used for the signing smoke test
 SIGNING_PRINCIPAL=""
 
-# OpenSSH client version and the version-appropriate name of the pubkey
-# algorithm directive (PubkeyAcceptedAlgorithms >= 8.5, PubkeyAcceptedKeyTypes
-# 7.0-8.4, empty = too old / unknown, directive skipped)
+# OpenSSH client version (major.minor), empty when unknown
 OPENSSH_VERSION=""
-PUBKEY_ALGOS_DIRECTIVE="PubkeyAcceptedAlgorithms"
 
 # Credential helper detected for this platform
 DETECTED_CRED_HELPER=""
@@ -121,6 +158,11 @@ HAS_FIDO2_TOKEN=false
 # Set when a dependency is missing — suppresses trailing output so install
 # instructions remain visible
 MISSING_DEPENDENCY=false
+
+# Installed git version (x.y.z) and the full `git --version` line, set by
+# check_dependencies. The full line keeps vendor suffixes like "(Apple Git-155)".
+GIT_VERSION=""
+GIT_VERSION_STRING=""
 
 # ------------------------------------------------------------------------------
 # Helpers
@@ -163,21 +205,39 @@ scan_quiet() {
 }
 
 # Strip inline comments and surrounding quotes from an SSH config value.
-# Handles: value # comment, "value", 'value', "value" # comment
+# Handles: value # comment, "value", 'value', "value" # comment — with any
+# whitespace around them. A quoted value ends at its closing quote, so a
+# trailing comment or stray whitespace after it is dropped.
 strip_ssh_value() {
     local val="$1"
-    # Remove inline comment (not inside quotes): strip ' #...' from end
-    # Be careful: only strip ' #' preceded by space (not part of path)
-    val="$(printf '%s' "$val" | sed 's/[[:space:]]#.*$//')"
-    # Remove surrounding double quotes
-    val="${val#\"}"
-    val="${val%\"}"
-    # Remove surrounding single quotes
-    val="${val#\'}"
-    val="${val%\'}"
-    # Trim whitespace
-    val="$(printf '%s' "$val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    val="${val#"${val%%[![:space:]]*}"}"
+    case "$val" in
+        \"*)
+            val="${val#\"}"
+            printf '%s' "${val%%\"*}"
+            return 0
+            ;;
+        \'*)
+            val="${val#\'}"
+            printf '%s' "${val%%\'*}"
+            return 0
+            ;;
+    esac
+    # Unquoted: a comment starts at whitespace followed by '#'.
+    val="$(printf '%s' "$val" | sed 's/[[:space:]]\{1,\}#.*$//;s/[[:space:]]*$//')"
     printf '%s' "$val"
+}
+
+# Format a value for writing into the SSH config: ssh splits arguments on
+# whitespace, so a value containing any must be double-quoted (a 1Password
+# socket path under "Group Containers" otherwise breaks every ssh call).
+ssh_quote_value() {
+    local value="$1"
+    case "$value" in
+        \"*\") printf '%s' "$value" ;;
+        *[[:space:]]*) printf '"%s"' "$value" ;;
+        *) printf '%s' "$value" ;;
+    esac
 }
 
 # List SSH config files to scan: the main config plus one level of Include
@@ -272,11 +332,22 @@ is_public_key_file() {
 is_public_key_material() {
     local line="$1"
     case "$line" in
-        ssh-ed25519\ *|ssh-rsa\ *|ssh-dss\ *|ecdsa-sha2-*\ *|sk-ssh-ed25519*|sk-ecdsa-sha2*)
+        ssh-ed25519\ *|ssh-rsa\ *|ssh-dss\ *|ecdsa-sha2-*\ *|sk-ssh-ed25519*|sk-ecdsa-sha2*|ssh-mldsa44-ed25519\ *)
             return 0 ;;
         *)
             return 1 ;;
     esac
+}
+
+# True for the public-key TYPES the signing wizard offers: ed25519 and ECDSA
+# (software or security key) and the hybrid post-quantum type. RSA and DSA are
+# left out.
+is_signing_key_type() {
+    case "$1" in
+        ssh-ed25519|sk-ssh-ed25519*|ecdsa-sha2-*|sk-ecdsa-sha2*|ssh-mldsa44-ed25519)
+            return 0 ;;
+    esac
+    return 1
 }
 
 print_info() {
@@ -318,6 +389,43 @@ prompt_yn() {
             ;;
         *) return 1 ;;
     esac
+}
+
+# Remember a mktemp path for removal on exit. Call it in the main shell, right
+# after mktemp: an array filled inside $(...) is lost with the subshell.
+register_temp_path() {
+    TEMP_PATHS+=("$1")
+}
+
+cleanup_temp_paths() {
+    local path
+    for path in ${TEMP_PATHS[@]+"${TEMP_PATHS[@]}"}; do
+        rm -rf -- "$path"
+    done
+    TEMP_PATHS=()
+}
+
+# Remove registered temp paths on every exit, including Ctrl-C at a hardware
+# touch or passphrase prompt. The signal traps turn the signal into an exit
+# so the EXIT handler runs.
+install_temp_cleanup() {
+    trap cleanup_temp_paths EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+}
+
+# Ask for one line of free text on the terminal and print it on stdout (empty
+# when the user just presses Enter). Never asks under -y: an unattended run
+# must not block on a terminal read, so callers get the empty "skipped" answer.
+prompt_line() {
+    local prompt="$1" answer=""
+    if [[ "$AUTO_YES" = true ]]; then
+        return 0
+    fi
+    printf '%s' "$prompt" >&2
+    read -r answer </dev/tty || answer=""
+    printf '%s' "$answer"
 }
 
 # ------------------------------------------------------------------------------
@@ -391,7 +499,7 @@ Options:
                     only — never runs or deletes anything in -y mode.
   --scan-depth N    Depth (directory levels below $HOME) for the bounded
                     .env/JSON secret-inventory walk. Non-negative integer,
-                    default 2 (covers ~/projects/<repo>/.env). Composes with
+                    default 4 (covers ~/src/<org>/<group>/<repo>/.env). Composes with
                     --audit and -y.
   --help, -h        Show this help message
   --version         Show version
@@ -435,19 +543,149 @@ version_gte() {
     return 1
 }
 
+# Upstream git security releases that fixed client-side code execution, file
+# writes or credential leaks. Each row: "<id>|<first patched version on every
+# maintained track>|<what an unpatched git exposes>". A track older than the
+# oldest listed one got no backport and must move to a newer track; a track
+# newer than the newest listed one shipped after the fix. Sources: upstream
+# RelNotes and GitHub advisories (GHSA-8h77-4q3w-gfgv, GHSA-r5ph-xg7q-xfrp,
+# GHSA-vwqx-4fm8-6qc9). Add a row for each new security release.
+readonly GIT_SECURITY_RELEASES=(
+    "2024-05|2.39.4 2.40.2 2.41.1 2.42.2 2.43.4 2.44.1 2.45.1|clone-time code execution (CVE-2024-32002, CVE-2024-32004, CVE-2024-32465)"
+    "2025-01|2.40.4 2.41.3 2.42.4 2.43.6 2.44.3 2.45.3 2.46.3 2.47.2 2.48.1|credentials sent to the wrong host or phished via crafted URLs (CVE-2024-52006, CVE-2024-50349)"
+    "2025-07|2.43.7 2.44.4 2.45.4 2.46.4 2.47.3 2.48.2 2.49.1 2.50.1|submodule clone code execution and bundle-uri file writes (CVE-2025-48384, CVE-2025-48385)"
+)
+
+# True when <version> includes a fix whose patched versions per track are the
+# space-separated <tracks> list.
+git_version_has_fix() {
+    local version="$1" tracks="$2"
+    local track="${version%.*}" entry newest=""
+    local IFS=' '
+    # shellcheck disable=SC2086 # Intentional: split the track list on spaces
+    for entry in $tracks; do
+        newest="$entry"
+        if [[ "${entry%.*}" == "$track" ]]; then
+            version_gte "$version" "$entry"
+            return $?
+        fi
+    done
+    # No backport for this track: fixed only when the track is newer than the
+    # newest patched release.
+    [[ -n "$newest" ]] || return 1
+    version_gte "${track}.0" "$newest"
+}
+
+# True when the installed git includes security release <id> (see table).
+git_has_security_fix() {
+    local wanted="$1" row
+    for row in "${GIT_SECURITY_RELEASES[@]}"; do
+        [[ "${row%%|*}" == "$wanted" ]] || continue
+        local rest="${row#*|}"
+        git_version_has_fix "$GIT_VERSION" "${rest%%|*}"
+        return $?
+    done
+    return 1
+}
+
+# The version to upgrade to for one release row: the patched version on the
+# installed track, or the newest track's when this track got no backport.
+git_fix_target() {
+    local version="$1" tracks="$2"
+    local track="${version%.*}" entry newest=""
+    local IFS=' '
+    # shellcheck disable=SC2086 # Intentional: split the track list on spaces
+    for entry in $tracks; do
+        newest="$entry"
+        if [[ "${entry%.*}" == "$track" ]]; then
+            printf '%s' "$entry"
+            return 0
+        fi
+    done
+    printf '%s' "$newest"
+}
+
+# Print the distribution package that owns the git binary ("name version"),
+# or nothing when git is not distro-packaged (Homebrew, Nix, Apple, self-built)
+# or on macOS. Distributions backport security fixes WITHOUT changing git's
+# upstream version (Ubuntu 24.04 ships "2.43.0" with the 2025 fixes), so for
+# these builds the version table cannot tell patched from unpatched.
+git_distro_package() {
+    [[ "$PLATFORM" == "linux" ]] || return 0
+    local bin out name
+    bin="$(command -v git 2>/dev/null)" || return 0
+    bin="$(readlink -f "$bin" 2>/dev/null || printf '%s' "$bin")"
+
+    if command -v dpkg-query >/dev/null 2>&1 && out="$(dpkg -S "$bin" 2>/dev/null)"; then
+        name="${out%%:*}"
+        # shellcheck disable=SC2016 # Intentional: dpkg-query format string, not a shell expansion
+        printf '%s %s' "$name" "$(dpkg-query -W -f='${Version}' "$name" 2>/dev/null || true)"
+    elif command -v rpm >/dev/null 2>&1 && out="$(rpm -qf --qf '%{NAME}-%{VERSION}-%{RELEASE}' "$bin" 2>/dev/null)"; then
+        printf '%s' "$out"
+    elif command -v apk >/dev/null 2>&1 && out="$(apk info --who-owns "$bin" 2>/dev/null)" && [[ "$out" == *"owned by "* ]]; then
+        printf '%s' "${out##*owned by }"
+    elif command -v pacman >/dev/null 2>&1 && out="$(pacman -Qo "$bin" 2>/dev/null)" && [[ "$out" == *"owned by "* ]]; then
+        printf '%s' "${out##*owned by }"
+    fi
+    return 0
+}
+
+# Audit the installed git against every known client-side security release.
+# Config hardening cannot make up for an unpatched git, so this is security
+# tier. Vendor builds (Apple Git) are judged by their upstream base version.
+# A distro-packaged git whose upstream version looks old is reported at
+# hygiene tier instead: its fixes may be backported, which the version string
+# does not reveal.
+audit_git_version() {
+    print_header "Git Version"
+    set_tier security
+
+    local row id rest tracks impact missing_ids="" missing=0 last_id=""
+    local package
+    package="$(git_distro_package)"
+    for row in "${GIT_SECURITY_RELEASES[@]}"; do
+        id="${row%%|*}"
+        last_id="$id"
+        rest="${row#*|}"
+        tracks="${rest%%|*}"
+        impact="${rest#*|}"
+        git_version_has_fix "$GIT_VERSION" "$tracks" && continue
+        missing=$((missing + 1))
+        missing_ids="${missing_ids:+${missing_ids}, }${id}"
+        [[ -z "$package" ]] || continue
+        print_warn "git ${GIT_VERSION} lacks the ${id} security release: ${impact} — upgrade to git >= $(git_fix_target "$GIT_VERSION" "$tracks")"
+    done
+
+    if (( missing == 0 )); then
+        print_ok "git ${GIT_VERSION} includes every known client-side security fix (through the ${last_id} release)"
+        return 0
+    fi
+    if [[ -n "$package" ]]; then
+        set_tier hygiene
+        print_warn "git ${GIT_VERSION} (distro package ${package}) predates the upstream fixes from the ${missing_ids} security release(s). Distributions backport fixes without changing git's version, so this cannot be confirmed here: keep the package current (apt/dnf/apk/pacman upgrade) and check your distribution's tracker for CVE-2025-48384"
+        set_tier security
+        return 0
+    fi
+    case "$GIT_VERSION_STRING" in
+        *"Apple Git"*)
+            print_info "Apple's bundled git lags upstream. Update the Xcode Command Line Tools, or install current git (brew install git) and put it first on PATH."
+            ;;
+    esac
+}
+
 check_dependencies() {
     # git required
     if ! command -v git >/dev/null 2>&1; then
         die "git is not installed"
     fi
 
-    local git_version
-    git_version="$(git --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
-    if [[ -z "$git_version" ]]; then
-        die "Could not parse git version from: $(git --version)"
+    GIT_VERSION_STRING="$(git --version)"
+    GIT_VERSION="$(printf '%s' "$GIT_VERSION_STRING" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+    if [[ -z "$GIT_VERSION" ]]; then
+        die "Could not parse git version from: $GIT_VERSION_STRING"
     fi
-    if ! version_gte "$git_version" "2.34.0"; then
-        die "git >= 2.34.0 required (found $git_version)"
+    if ! version_gte "$GIT_VERSION" "2.34.0"; then
+        die "git >= 2.34.0 required (found $GIT_VERSION)"
     fi
 
     # ssh-keygen required
@@ -471,40 +709,64 @@ check_dependencies() {
     detect_credential_helper
 }
 
-# Parse the OpenSSH client version and pick the version-appropriate name for
-# the pubkey algorithm directive. An unknown option in ~/.ssh/config makes
-# EVERY ssh invocation fail ("Bad configuration option"), so getting the name
-# wrong would break all SSH-based git operations.
+# Parse the OpenSSH client version (major.minor) into OPENSSH_VERSION. Left
+# empty for a missing or non-OpenSSH client; version-dependent directives then
+# fall back to their most compatible spelling.
 detect_openssh_version() {
-    if ! command -v ssh >/dev/null 2>&1; then
-        PUBKEY_ALGOS_DIRECTIVE=""
-        print_warn "ssh client not found — skipping SSH algorithm restrictions"
-        return
-    fi
-
-    local ver_out major minor
+    command -v ssh >/dev/null 2>&1 || return 0
+    local ver_out
     ver_out="$(ssh -V 2>&1 || true)"
     if [[ "$ver_out" =~ OpenSSH_([0-9]+)\.([0-9]+) ]]; then
-        major="${BASH_REMATCH[1]}"
-        minor="${BASH_REMATCH[2]}"
-    else
-        # Unknown client (e.g. a non-OpenSSH ssh) — don't risk writing an
-        # option it may not understand
-        PUBKEY_ALGOS_DIRECTIVE=""
-        print_warn "Could not parse OpenSSH version ($ver_out) — skipping SSH algorithm restrictions"
-        return
+        OPENSSH_VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
     fi
+    return 0
+}
 
-    OPENSSH_VERSION="${major}.${minor}"
-    if (( major > 8 )) || { (( major == 8 )) && (( minor >= 5 )); }; then
-        PUBKEY_ALGOS_DIRECTIVE="PubkeyAcceptedAlgorithms"
-    elif (( major >= 7 )); then
-        # Same option, pre-8.5 spelling
-        PUBKEY_ALGOS_DIRECTIVE="PubkeyAcceptedKeyTypes"
+# True when the ssh binary <path> (default: the ssh on PATH) lists the hybrid
+# post-quantum signature key type. Matching the exact name matters: OpenSSH
+# 10.4 and 10.5 carried an experimental variant under an "@openssh.com" suffix
+# whose keys 10.6 no longer reads.
+ssh_binary_supports_pq_signatures() {
+    local ssh_bin="${1:-ssh}" types
+    types="$("$ssh_bin" -Q key 2>/dev/null || true)"
+    case $'\n'"${types}"$'\n' in
+        *$'\n'"${PQ_SIGNATURE_KEY_TYPE}"$'\n'*) return 0 ;;
+    esac
+    return 1
+}
+
+ssh_supports_pq_signatures() {
+    ssh_binary_supports_pq_signatures ssh
+}
+
+# What a holder of an RSA, DSA or ECDSA key should move to on this client.
+ssh_key_migration_advice() {
+    if ssh_supports_pq_signatures; then
+        printf 'migrate to a post-quantum hybrid key (ssh-keygen -t %s) where your servers accept it, otherwise ed25519' "$PQ_SIGNATURE_KEYGEN_TYPE"
     else
-        PUBKEY_ALGOS_DIRECTIVE=""
-        print_warn "OpenSSH ${OPENSSH_VERSION} predates pubkey algorithm restrictions — directive skipped"
+        printf 'migrate to ed25519 now, and to a post-quantum hybrid key (%s) once your client is OpenSSH 10.6+' "$PQ_SIGNATURE_KEYGEN_TYPE"
     fi
+}
+
+# The AddKeysToAgent value dev-harden recommends for this client.
+recommended_add_keys_to_agent() {
+    if [[ -n "$OPENSSH_VERSION" ]] && version_gte "${OPENSSH_VERSION}.0" "8.2.0"; then
+        printf '%s' "$SSH_AGENT_KEY_LIFETIME"
+    else
+        printf 'yes'
+    fi
+}
+
+# True for AddKeysToAgent values that do not hold keys indefinitely: no,
+# confirm (optionally with an interval) or a time interval such as 8h or 1h30m.
+# "ask" only confirms the ADD; the key then stays like "yes".
+add_keys_value_is_bounded() {
+    local value
+    value="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    case "$value" in
+        no|confirm|"confirm "*) return 0 ;;
+    esac
+    [[ "$value" =~ ^([0-9]+[smhdw]?)+$ ]]
 }
 
 # Check if a credential.helper value corresponds to a keychain-backed store.
@@ -512,7 +774,9 @@ detect_openssh_version() {
 is_keychain_credential_helper() {
     local helper="$1"
     case "$helper" in
-        osxkeychain|manager|manager-core) return 0 ;;
+        osxkeychain|manager|manager-core|wincred) return 0 ;;
+        *git-credential-osxkeychain*)     return 0 ;;
+        *git-credential-manager*)         return 0 ;;
         *git-credential-libsecret*)       return 0 ;;
         *git-credential-gnome-keyring*)   return 0 ;;
         *)                                return 1 ;;
@@ -592,26 +856,623 @@ credential_install_hint() {
 }
 
 # ------------------------------------------------------------------------------
+# Effective git configuration (system + global scopes)
+# ------------------------------------------------------------------------------
+#
+# The audit judges what git will actually do, not only what ~/.gitconfig says.
+# git reads the system file, then the global one: for single-valued keys the
+# later value wins, while multi-valued keys such as credential.helper collect
+# values from every scope. include.path directives are followed. Repository
+# and worktree scopes are left out on purpose: the audit describes the user's
+# defaults and may run from inside any checkout.
+
+# True for git's spellings of boolean true.
+is_truthy() {
+    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+        1|true|yes|on) return 0 ;;
+    esac
+    return 1
+}
+
+# Global config files in git's read order (later wins): the XDG file, then
+# ~/.gitconfig. GIT_CONFIG_GLOBAL replaces both. `git config --global --get`
+# reads only ONE of the two, so the audit reads each file explicitly.
+global_gitconfig_files() {
+    if [[ -n "${GIT_CONFIG_GLOBAL:-}" ]]; then
+        printf '%s\n' "$GIT_CONFIG_GLOBAL"
+        return 0
+    fi
+    printf '%s\n' "${XDG_CONFIG_HOME:-${HOME}/.config}/git/config" "${HOME}/.gitconfig"
+}
+
+# Config sources the audit reads, in git's read order, as "scope<TAB>file"
+# lines. The system source has an empty file field (read via --system, which
+# honours GIT_CONFIG_SYSTEM); global sources are only listed when they exist.
+git_cfg_sources() {
+    if ! is_truthy "${GIT_CONFIG_NOSYSTEM:-}"; then
+        printf 'system\t\n'
+    fi
+    local f
+    while IFS= read -r f; do
+        [[ -f "$f" ]] && printf 'global\t%s\n' "$f"
+    done < <(global_gitconfig_files)
+    return 0
+}
+
+# Run `git config <args>` against one source (see git_cfg_sources).
+git_cfg_from_source() {
+    local scope="$1" file="$2"
+    shift 2
+    if [[ "$scope" == "system" ]]; then
+        git config --system --includes "$@" 2>/dev/null || true
+    else
+        git config --file "$file" --includes "$@" 2>/dev/null || true
+    fi
+}
+
+# Print every value of <key> as "scope<TAB>value", in read order.
+git_cfg_scoped_all() {
+    local key="$1" scope file value
+    while IFS=$'\t' read -r scope file; do
+        while IFS= read -r value; do
+            printf '%s\t%s\n' "$scope" "$value"
+        done < <(git_cfg_from_source "$scope" "$file" --get-all "$key")
+    done < <(git_cfg_sources)
+}
+
+# Print "scope<TAB>key value" for every key matching <regexp>, in read order.
+git_cfg_scoped_regexp() {
+    local regexp="$1" scope file line
+    while IFS=$'\t' read -r scope file; do
+        while IFS= read -r line; do
+            printf '%s\t%s\n' "$scope" "$line"
+        done < <(git_cfg_from_source "$scope" "$file" --get-regexp "$regexp")
+    done < <(git_cfg_sources)
+}
+
+# Hide the userinfo part of any URL in <text> (https://user:token@host →
+# https://***@host) so keys and values can be printed without leaking tokens.
+redact_url_userinfo() {
+    printf '%s' "$1" | sed -E 's#://[^/@[:space:]]+@#://***@#g'
+}
+
+# Print the effective "scope<TAB>value" of a single-valued <key>: the last
+# value git reads. Prints nothing when the key is unset in every scope.
+git_cfg_last() {
+    local key="$1" line last=""
+    while IFS= read -r line; do
+        last="$line"
+    done < <(git_cfg_scoped_all "$key")
+    printf '%s' "$last"
+}
+
+# Effective value of a single-valued <key> (empty when unset).
+git_cfg_get() {
+    local last
+    last="$(git_cfg_last "$1")"
+    printf '%s' "${last#*$'\t'}"
+}
+
+# Effective value of a single-valued <key> in the GLOBAL files only (empty
+# when unset there). Use this where the caller is about to edit the global
+# config; `git config --global --get` would read just one of the two files.
+git_cfg_global_get() {
+    local key="$1" scope value last=""
+    while IFS=$'\t' read -r scope value; do
+        [[ "$scope" == "global" ]] && last="$value"
+    done < <(git_cfg_scoped_all "$key")
+    printf '%s' "$last"
+}
+
+# True when plain http:// URLs are rewritten to https://. The key is
+# multi-valued: git:// or other prefixes may be mapped alongside.
+https_rewrites_http() {
+    local scope value
+    while IFS=$'\t' read -r scope value; do
+        [[ "$value" == "http://" ]] && return 0
+    done < <(git_cfg_scoped_all 'url.https://.insteadOf')
+    return 1
+}
+
+# URL-scoped credential.<url>.helper entries after git's reset rule, as
+# "scope<TAB>key value" lines in read order. Each URL key keeps its own list:
+# an empty value discards the helpers read before it for THAT key only (gh
+# writes one ahead of its own helper).
+git_cfg_effective_url_helpers() {
+    git_cfg_scoped_regexp '^credential\..+\.helper$' | awk -F '\t' '
+        {
+            sep = index($2, " ")
+            key = sep ? substr($2, 1, sep - 1) : $2
+            value = sep ? substr($2, sep + 1) : ""
+            if (value == "") {
+                for (i = 1; i <= count; i++) if (keys[i] == key) dropped[i] = 1
+                next
+            }
+            count++
+            keys[count] = key
+            lines[count] = $0
+        }
+        END { for (i = 1; i <= count; i++) if (!dropped[i]) print lines[i] }
+    '
+}
+
+# Values of a multi-valued <key> after git's reset rule: an empty value
+# discards every value read before it, across scopes. "scope<TAB>value" lines.
+git_cfg_effective_list() {
+    local key="$1" line acc=""
+    while IFS= read -r line; do
+        if [[ -z "${line#*$'\t'}" ]]; then
+            acc=""
+            continue
+        fi
+        acc="${acc}${line}"$'\n'
+    done < <(git_cfg_scoped_all "$key")
+    printf '%s' "$acc"
+}
+
+# Normalise a boolean-looking config value so "yes"/"on"/"1" compare equal to
+# "true" (and "no"/"off"/"0" to "false"). Other values pass through unchanged.
+normalize_cfg_value() {
+    local value="$1"
+    case "$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')" in
+        true|yes|on|1)  printf 'true' ;;
+        false|no|off|0) printf 'false' ;;
+        *)              printf '%s' "$value" ;;
+    esac
+}
+
+# " (system scope)" when <scope> is not the global file, else nothing.
+scope_suffix() {
+    local scope="$1"
+    if [[ -n "$scope" ]] && [[ "$scope" != "global" ]]; then
+        printf ' (%s scope)' "$scope"
+    fi
+}
+
+# True when config value <current> satisfies <expected>. An expected path
+# written with a leading ~ also matches the same path spelled out in full:
+# git expands both to the same file.
+cfg_value_matches() {
+    local current="$1" expected="$2"
+    [[ "$current" == "$expected" ]] && return 0
+    [[ "$expected" == \~/* ]] || return 1
+    [[ "${current/#\~/$HOME}" == "${expected/#\~/$HOME}" ]]
+}
+
+# ------------------------------------------------------------------------------
 # Audit functions
 # ------------------------------------------------------------------------------
 
-# Check a single git config key against expected value.
-# Returns: prints status, updates counters.
+# Check a single git config key against its expected value, using the
+# effective value across the system and global scopes.
 audit_git_setting() {
     local key="$1"
     local expected="$2"
     local label="${3:-$key}"
 
-    local current
-    current="$(git config --global --get "$key" 2>/dev/null || true)"
+    local last scope current
+    last="$(git_cfg_last "$key")"
+    scope="${last%%$'\t'*}"
+    current="${last#*$'\t'}"
+    if [[ "$expected" == "true" || "$expected" == "false" ]]; then
+        current="$(normalize_cfg_value "$current")"
+    fi
 
     if [[ -z "$current" ]]; then
         print_miss "$label (expected: $expected)"
-    elif [[ "$current" = "$expected" ]]; then
-        print_ok "$label = $current"
+    elif cfg_value_matches "$current" "$expected"; then
+        print_ok "$label = ${current}$(scope_suffix "$scope")"
     else
-        print_warn "$label = $current (expected: $expected)"
+        print_warn "$label = ${current}$(scope_suffix "$scope") (expected: $expected)"
     fi
+}
+
+# Like audit_git_setting, for keys whose git default already equals the
+# recommended value: unset is OK. dev-harden still pins them on apply, but an
+# unset key must not count as an issue.
+audit_git_default_setting() {
+    local key="$1"
+    local expected="$2"
+
+    if [[ -z "$(git_cfg_get "$key")" ]]; then
+        print_ok "$key unset (git default: $expected)"
+        return 0
+    fi
+    audit_git_setting "$key" "$expected"
+}
+
+# fetch.fsckObjects / receive.fsckObjects fall back to transfer.fsckObjects
+# when unset, so an unset key under transfer.fsckObjects=true is already on.
+audit_fsck_setting() {
+    local key="$1"
+    local transfer
+    transfer="$(normalize_cfg_value "$(git_cfg_get transfer.fsckObjects)")"
+    if [[ -z "$(git_cfg_get "$key")" ]] && [[ "$transfer" == "true" ]]; then
+        print_ok "$key unset (inherits transfer.fsckObjects = true)"
+        return 0
+    fi
+    audit_git_setting "$key" "true"
+}
+
+# Print the policy git applies to protocol <name> as "policy<TAB>source",
+# following git's lookup: protocol.<name>.allow, then protocol.allow, then the
+# built-in default (http/https/git/ssh always, ext never, everything else
+# user; before git 2.38.1, file was also "always").
+protocol_effective_policy() {
+    local name="$1" value
+    value="$(git_cfg_get "protocol.${name}.allow")"
+    if [[ -n "$value" ]]; then
+        printf '%s\tprotocol.%s.allow' "$value" "$name"
+        return 0
+    fi
+    value="$(git_cfg_get protocol.allow)"
+    if [[ -n "$value" ]]; then
+        printf '%s\tprotocol.allow' "$value"
+        return 0
+    fi
+    case "$name" in
+        http|https|git|ssh) value="always" ;;
+        ext)                value="never" ;;
+        file)
+            if version_gte "$GIT_VERSION" "2.38.1"; then
+                value="user"
+            else
+                value="always"
+            fi
+            ;;
+        *)                  value="user" ;;
+    esac
+    printf '%s\tgit default' "$value"
+}
+
+# Audit the effective policy of one protocol against a space-separated list of
+# acceptable policies. The first acceptable policy is the one dev-harden sets.
+audit_protocol_policy() {
+    local name="$1" accepted="$2"
+    local result policy origin wanted
+    result="$(protocol_effective_policy "$name")"
+    policy="${result%%$'\t'*}"
+    origin="${result#*$'\t'}"
+    wanted="${accepted%% *}"
+
+    case " ${accepted} " in
+        *" ${policy} "*)
+            print_ok "protocol ${name}: ${policy} (${origin})"
+            ;;
+        *)
+            print_warn "protocol ${name}: ${policy} via ${origin} (expected: ${wanted} — set protocol.${name}.allow ${wanted})"
+            ;;
+    esac
+}
+
+# core.fsmonitor: unset, false and true (git's built-in daemon) are all fine.
+# Only a hook command deserves a look — it runs on every status/diff.
+audit_fsmonitor() {
+    local last scope value
+    last="$(git_cfg_last core.fsmonitor)"
+    scope="${last%%$'\t'*}"
+    value="${last#*$'\t'}"
+    case "$(normalize_cfg_value "$value")" in
+        "")    print_ok "core.fsmonitor unset (no filesystem monitor)" ;;
+        false) print_ok "core.fsmonitor = false" ;;
+        true)  print_ok "core.fsmonitor = true (git's built-in daemon)" ;;
+        *)     print_warn "core.fsmonitor = ${value}$(scope_suffix "$scope") runs an external command on every status — confirm you installed it" ;;
+    esac
+}
+
+# core.symlinks=false mitigates CVE-2024-32002 (clone RCE via symlinked
+# submodules). The fix shipped in the May 2024 security release, so on a
+# patched git the setting only breaks symlink-heavy checkouts (Nix, devenv,
+# monorepos). Only recommend it while git itself is unpatched — the git
+# version check reports that as the security issue.
+audit_symlinks() {
+    local value
+    value="$(normalize_cfg_value "$(git_cfg_get core.symlinks)")"
+    if [[ "$value" == "false" ]]; then
+        print_ok "core.symlinks = false"
+        return 0
+    fi
+    if git_has_security_fix "2024-05"; then
+        print_ok "core.symlinks not needed (git ${GIT_VERSION} includes the CVE-2024-32002 fix)"
+        return 0
+    fi
+    print_miss "core.symlinks (expected: false until git is upgraded past CVE-2024-32002)"
+}
+
+# safe.directory=* disables the repository ownership check (CVE-2022-24765).
+# Values accumulate across scopes and an empty value resets the list.
+audit_safe_directory() {
+    local line scope value flagged=false
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        scope="${line%%$'\t'*}"
+        value="${line#*$'\t'}"
+        if [[ "$value" == "*" ]]; then
+            print_warn "safe.directory = *$(scope_suffix "$scope") disables ownership checks (CVE-2022-24765). Remove this setting."
+            flagged=true
+        fi
+    done <<EOF
+$(git_cfg_effective_list safe.directory)
+EOF
+    [[ "$flagged" == true ]] || print_ok "safe.directory has no * wildcard"
+}
+
+# --- git over HTTPS: can the TLS library do a post-quantum key exchange? ---
+# git has no setting for TLS key-exchange groups, so this is detection only.
+# The answer comes from the libcurl that git's HTTPS helper is linked against,
+# which is often not the libcurl behind the curl on PATH.
+
+# Print the first libcurl path in the output of otool -L or ldd.
+libcurl_path_from() {
+    local line word
+    while IFS= read -r line; do
+        [[ "$line" == *libcurl* ]] || continue
+        while IFS=' ' read -r -d ' ' word; do
+            if [[ "$word" == /*libcurl* ]]; then
+                printf '%s' "$word"
+                return 0
+            fi
+        done <<<"${line//$'\t'/ } "
+    done <<<"$1"
+    return 0
+}
+
+# Print the libcurl the binary <path> is dynamically linked against. Empty
+# for a static build or when neither otool nor ldd is available.
+linked_libcurl() {
+    local binary="$1" listing=""
+    if command -v otool >/dev/null 2>&1; then
+        listing="$(otool -L "$binary" 2>/dev/null || true)"
+    elif command -v ldd >/dev/null 2>&1; then
+        listing="$(ldd "$binary" 2>/dev/null || true)"
+    fi
+    libcurl_path_from "$listing"
+}
+
+# Print the TLS library named in the first line of "curl -V", e.g.
+# LibreSSL/3.3.6. Empty when none of the known names appears.
+parse_curl_tls_backend() {
+    local word
+    while IFS=' ' read -r -d ' ' word; do
+        case "$word" in
+            OpenSSL/*|LibreSSL/*|GnuTLS/*|BoringSSL*|AWS-LC/*|wolfSSL/*|mbedTLS/*|rustls-ffi/*|quictls/*)
+                printf '%s' "$word"
+                return 0
+                ;;
+        esac
+    done <<<"$1 "
+    return 0
+}
+
+# Print yes, no or unknown: can the TLS library <name/version> negotiate the
+# hybrid X25519MLKEM768 group? OpenSSL offers it by default from 3.5. Apple's
+# LibreSSL (3.3.x on macOS 27) has no ML-KEM. Everything else is left unknown
+# rather than guessed from a version table that would go stale.
+tls_backend_pq_capable() {
+    local backend="$1" version=""
+    if [[ "$backend" =~ ([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+        version="${BASH_REMATCH[1]}"
+    fi
+    case "$backend" in
+        OpenSSL/*)
+            if [[ -n "$version" ]] && version_gte "$version" "3.5.0"; then
+                printf 'yes'
+            elif [[ -n "$version" ]]; then
+                printf 'no'
+            else
+                printf 'unknown'
+            fi
+            ;;
+        LibreSSL/*)
+            if [[ -n "$version" ]] && ! version_gte "$version" "4.1.0"; then
+                printf 'no'
+            else
+                printf 'unknown'
+            fi
+            ;;
+        *) printf 'unknown' ;;
+    esac
+}
+
+# Print a curl executable linked against the libcurl <path>: the one installed
+# beside that library, else the curl on PATH. Empty when neither matches.
+curl_binary_for() {
+    local libcurl="$1" candidate
+    for candidate in "${libcurl%/lib/*}/bin/curl" "$(command -v curl 2>/dev/null || true)"; do
+        [[ -x "$candidate" ]] || continue
+        if [[ "$(linked_libcurl "$candidate")" == "$libcurl" ]]; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# Print the TLS library behind git's HTTPS transport (e.g. LibreSSL/3.3.6),
+# or nothing when it cannot be determined.
+git_https_tls_backend() {
+    local helper libcurl own_curl version_line
+    helper="$(git --exec-path 2>/dev/null || true)/git-remote-https"
+    [[ -f "$helper" ]] || return 0
+    libcurl="$(linked_libcurl "$helper")"
+    [[ -n "$libcurl" ]] || return 0
+    # Debian and Ubuntu link git against the GnuTLS flavour of libcurl, which
+    # no curl binary reports on.
+    if [[ "$libcurl" == *libcurl-gnutls* ]]; then
+        printf 'GnuTLS'
+        return 0
+    fi
+    own_curl="$(curl_binary_for "$libcurl")"
+    [[ -n "$own_curl" ]] || return 0
+    version_line="$("$own_curl" -V 2>/dev/null || true)"
+    parse_curl_tls_backend "${version_line%%$'\n'*}"
+}
+
+# An advisory, never a finding: no git or ssh setting changes the TLS library,
+# and on macOS every git links Apple's libcurl, so a warning could not be
+# cleared. Capability is also only half the answer — the server has to offer
+# the hybrid group too.
+audit_https_pq() {
+    local backend
+    backend="$(git_https_tls_backend)"
+    case "$(tls_backend_pq_capable "$backend")" in
+        yes)
+            print_ok "git over HTTPS: ${backend} can do post-quantum key exchange (X25519MLKEM768) — whether a session uses it depends on the server"
+            ;;
+        no)
+            print_info "git over HTTPS: ${backend} cannot do post-quantum key exchange — HTTPS fetches and pushes can be recorded now and decrypted later; prefer SSH remotes for private repositories, or a git built against OpenSSL 3.5+"
+            ;;
+        *)
+            print_info "git over HTTPS: could not tell whether the TLS library${backend:+ (${backend})} supports post-quantum key exchange"
+            ;;
+    esac
+}
+
+# http.sslVerify defaults to true, so unset is fine; only an explicit false
+# (in any scope, or for any URL) is a MITM hole.
+audit_ssl_verify() {
+    local last scope value
+    last="$(git_cfg_last http.sslVerify)"
+    scope="${last%%$'\t'*}"
+    value="$(normalize_cfg_value "${last#*$'\t'}")"
+    if [[ -z "$value" ]]; then
+        print_ok "http.sslVerify unset (git default: true — not overridden)"
+    elif [[ "$value" = "true" ]]; then
+        print_ok "http.sslVerify = true$(scope_suffix "$scope")"
+    else
+        print_warn "http.sslVerify = ${value}$(scope_suffix "$scope") (MITM risk — remove this override)"
+    fi
+
+    local line key_value key
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        scope="${line%%$'\t'*}"
+        key_value="${line#*$'\t'}"
+        key="${key_value%% *}"
+        value="$(normalize_cfg_value "${key_value#* }")"
+        [[ "$value" == "false" ]] || continue
+        print_warn "$(redact_url_userinfo "$key") = false$(scope_suffix "$scope") — TLS verification disabled for that URL (MITM risk)"
+    done <<EOF
+$(git_cfg_scoped_regexp '^http\..+\.sslverify$')
+EOF
+}
+
+# core.sshCommand replaces the ssh git runs. Options on its command line
+# outrank ~/.ssh/config, so one that disables host key checking silently
+# undoes StrictHostKeyChecking. Any other value is the user's business.
+audit_ssh_command_setting() {
+    local last
+    last="$(git_cfg_last core.sshCommand)"
+    ssh_command_bypasses_hostkeys "${last#*$'\t'}" || return 0
+    print_warn "core.sshCommand disables SSH host key verification$(scope_suffix "${last%%$'\t'*}") (MITM risk) — remove the StrictHostKeyChecking/UserKnownHostsFile options"
+}
+
+# fsck message ids that reject the repository shapes behind git's clone-time
+# code-execution bugs (malicious .gitmodules, .git/.. path tricks, symlinked
+# dot-files). Lower-case ERE matched against the <msg-id> part of a key.
+readonly FSCK_CRITICAL_ID_ERE='^(gitmodules|hasdot|gitattributessymlink|gitignoresymlink|mailmapsymlink)'
+
+# [fetch.|receive.]fsck.<msg-id> = ignore switches one object check off again
+# under transfer.fsckObjects. Common overrides for sloppy history
+# (zeroPaddedFilemode, badTimezone, …) are harmless and not mentioned; the ids
+# above are the checks that matter.
+audit_fsck_overrides() {
+    local line scope key_value key msg_id
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        scope="${line%%$'\t'*}"
+        key_value="${line#*$'\t'}"
+        key="${key_value%% *}"
+        [[ "$(printf '%s' "${key_value#* }" | tr '[:upper:]' '[:lower:]')" == "ignore" ]] || continue
+        msg_id="${key##*.}"
+        printf '%s' "$msg_id" | grep -qE "$FSCK_CRITICAL_ID_ERE" || continue
+        print_warn "${key} = ignore$(scope_suffix "$scope") switches off an object check that blocks malicious repositories — remove it"
+    done <<EOF
+$(git_cfg_scoped_regexp '^(fetch\.|receive\.)?fsck\.')
+EOF
+}
+
+# Classify a credential.helper value: plaintext, keychain, memory, cli, other.
+credential_helper_kind() {
+    local helper="$1"
+    case "$helper" in
+        store|"store "*|*git-credential-store*)
+            printf 'plaintext' ;;
+        *"gh auth git-credential"*|*"glab auth git-credential"*)
+            printf 'cli' ;;
+        cache|"cache "*|*git-credential-cache*)
+            printf 'memory' ;;
+        *)
+            if is_keychain_credential_helper "$helper"; then
+                printf 'keychain'
+            else
+                printf 'other'
+            fi
+            ;;
+    esac
+}
+
+# Report one effective credential helper (from <scope>) by its kind. Inline
+# "!" helpers are never printed (they can echo a literal password), and URLs
+# in keys and values have their userinfo redacted.
+audit_one_credential_helper() {
+    local scope="$1" key="$2" helper="$3"
+    local where
+    where="$(scope_suffix "$scope")"
+    key="$(redact_url_userinfo "$key")"
+    case "$(credential_helper_kind "$helper")" in
+        plaintext)
+            print_warn "${key} = ${helper}${where} (INSECURE: stores passwords in plaintext, e.g. ~/.git-credentials)" ;;
+        keychain)
+            print_ok "${key} = ${helper}${where} (keychain-backed)" ;;
+        memory)
+            print_ok "${key} = ${helper}${where} (in-memory cache, nothing written to disk)" ;;
+        cli)
+            print_ok "${key} = ${helper}${where} (delegates to the forge CLI's credential store)" ;;
+        *)
+            if [[ "$helper" == "$DETECTED_CRED_HELPER" ]]; then
+                print_ok "${key} = ${helper}${where}"
+            elif [[ "$helper" == "!"* ]]; then
+                print_warn "${key} = (inline shell helper, not shown)${where} — not a known keychain-backed helper"
+            else
+                print_warn "${key} = $(redact_url_userinfo "$helper")${where} (not a known keychain-backed helper)"
+            fi
+            ;;
+    esac
+}
+
+# git runs EVERY credential helper from every scope, in order (an empty value
+# resets the list), plus URL-scoped credential.<url>.helper entries for
+# matching hosts. A plaintext store in the system file is as dangerous as one
+# in ~/.gitconfig, so all of them are audited.
+audit_credential_helpers() {
+    print_header "Credential Storage"
+
+    local helpers line scope
+    helpers="$(git_cfg_effective_list credential.helper)"
+    if [[ -z "$helpers" ]]; then
+        set_tier hygiene
+        print_miss "credential.helper not set (credentials won't be cached)"
+        set_tier security
+    else
+        while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
+            scope="${line%%$'\t'*}"
+            audit_one_credential_helper "$scope" "credential.helper" "${line#*$'\t'}"
+        done <<EOF
+$helpers
+EOF
+    fi
+
+    local key_value
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        scope="${line%%$'\t'*}"
+        key_value="${line#*$'\t'}"
+        audit_one_credential_helper "$scope" "${key_value%% *}" "${key_value#* }"
+    done <<EOF
+$(git_cfg_effective_url_helpers)
+EOF
 }
 
 audit_git_config() {
@@ -621,105 +1482,85 @@ audit_git_config() {
 
     # Warn if useConfigOnly would lock out commits (no global identity)
     local has_name has_email
-    has_name="$(git config --global --get user.name 2>/dev/null || true)"
-    has_email="$(git config --global --get user.email 2>/dev/null || true)"
+    has_name="$(git_cfg_get user.name)"
+    has_email="$(git_cfg_get user.email)"
     if [[ -z "$has_name" || -z "$has_email" ]]; then
         print_warn "user.name/user.email not set globally — useConfigOnly=true will block commits outside configured repos"
     fi
 
+    audit_git_version
+
     print_header "Object Integrity"
     set_tier security
     audit_git_setting "transfer.fsckObjects" "true"
-    audit_git_setting "fetch.fsckObjects" "true"
-    audit_git_setting "receive.fsckObjects" "true"
-    audit_git_setting "transfer.bundleURI" "false"
+    audit_fsck_setting "fetch.fsckObjects"
+    audit_fsck_setting "receive.fsckObjects"
+    audit_git_default_setting "transfer.bundleURI" "false"
     set_tier hygiene
+    audit_fsck_overrides
     audit_git_setting "fetch.prune" "true"
-    set_tier security
 
     print_header "Protocol Restrictions"
-    audit_git_setting "protocol.version" "2"
+    set_tier security
     audit_git_setting "protocol.allow" "never"
-    audit_git_setting "protocol.https.allow" "always"
-    audit_git_setting "protocol.ssh.allow" "always"
-    audit_git_setting "protocol.file.allow" "user"
-    audit_git_setting "protocol.git.allow" "never"
-    audit_git_setting "protocol.ext.allow" "never"
+    audit_protocol_policy file "user never"
+    audit_protocol_policy git "never"
+    audit_protocol_policy ext "never"
+    set_tier hygiene
+    audit_protocol_policy https "always"
+    audit_protocol_policy ssh "always"
+    set_tier preference
+    audit_git_default_setting "protocol.version" "2"
 
     print_header "Filesystem Protection"
-    audit_git_setting "core.protectNTFS" "true"
-    audit_git_setting "core.protectHFS" "true"
-    audit_git_setting "core.fsmonitor" "false"
-    audit_git_setting "core.symlinks" "false"
+    set_tier hygiene
+    audit_git_default_setting "core.protectNTFS" "true"
+    if [[ "$PLATFORM" == "macos" ]]; then
+        audit_git_default_setting "core.protectHFS" "true"
+    else
+        audit_git_setting "core.protectHFS" "true"
+    fi
+    audit_fsmonitor
+    audit_symlinks
 
     print_header "Hook Control"
+    set_tier security
     # shellcheck disable=SC2088 # Intentional: git config stores literal ~
     audit_git_setting "core.hooksPath" "~/.config/git/hooks"
 
     print_header "Repository Safety"
     audit_git_setting "safe.bareRepository" "explicit"
-    audit_git_setting "submodule.recurse" "false"
+    audit_git_default_setting "submodule.recurse" "false"
+    audit_safe_directory
 
-    # Detect dangerous safe.directory = * wildcard (CVE-2022-24765)
-    local safe_dirs
-    safe_dirs="$(git config --global --get-all safe.directory 2>/dev/null || true)"
-    if printf '%s\n' "$safe_dirs" | grep -qx '\*'; then
-        print_warn "safe.directory = * disables ownership checks (CVE-2022-24765). Remove this setting."
-    fi
-
-    print_header "Pull/Merge Hardening"
+    print_header "Pull Hardening"
     set_tier hygiene
     audit_git_setting "pull.ff" "only"
-    audit_git_setting "merge.ff" "only"
 
-    # AC-15: warn if pull.rebase is set (conflicts with pull.ff=only)
+    # pull.rebase conflicts with pull.ff=only
     local pull_rebase
-    pull_rebase="$(git config --global --get pull.rebase 2>/dev/null || true)"
+    pull_rebase="$(git_cfg_get pull.rebase)"
     if [[ -n "$pull_rebase" ]]; then
         print_warn "pull.rebase = $pull_rebase (conflicts with pull.ff=only — consider unsetting)"
+    fi
+    # Earlier releases pinned merge.ff=only. It protects against no attack
+    # (pulls are already covered) and blocks ordinary feature-branch merges.
+    if [[ "$(git_cfg_get merge.ff)" == "only" ]]; then
+        print_info "merge.ff = only is no longer recommended (blocks ordinary merges; pull.ff=only already guards pulls). Remove it with: git config --global --unset merge.ff"
     fi
 
     print_header "Transport Security"
     set_tier security
-    # url.<base>.insteadOf needs special handling
-    local instead_of
-    instead_of="$(git config --global --get 'url.https://.insteadOf' 2>/dev/null || true)"
-    if [[ -z "$instead_of" ]]; then
+    if https_rewrites_http; then
+        print_ok "url.\"https://\".insteadOf includes http://"
+    else
         print_miss "url.\"https://\".insteadOf (expected: http://)"
-    elif [[ "$instead_of" = "http://" ]]; then
-        print_ok "url.\"https://\".insteadOf = http://"
-    else
-        print_warn "url.\"https://\".insteadOf = $instead_of (expected: http://)"
     fi
+    audit_ssl_verify
+    audit_ssh_command_setting
+    audit_https_pq
 
-    # http.sslVerify: git's default is already true — unset is NOT the same
-    # as overridden. Only flag an explicit insecure override.
-    local ssl_verify
-    ssl_verify="$(git config --global --get http.sslVerify 2>/dev/null || true)"
-    if [[ -z "$ssl_verify" ]]; then
-        print_ok "http.sslVerify unset (git default: true — not overridden)"
-    elif [[ "$ssl_verify" = "true" ]]; then
-        print_ok "http.sslVerify = true"
-    else
-        print_warn "http.sslVerify = $ssl_verify (MITM risk — remove this override)"
-    fi
-
-    print_header "Credential Storage"
-    local cred_current
-    cred_current="$(git config --global --get credential.helper 2>/dev/null || true)"
-    if [[ -z "$cred_current" ]]; then
-        set_tier hygiene
-        print_miss "credential.helper not set (credentials won't be cached)"
-        set_tier security
-    elif [[ "$cred_current" = "store" ]]; then
-        print_warn "credential.helper = store (INSECURE: stores passwords in plaintext ~/.git-credentials)"
-    elif is_keychain_credential_helper "$cred_current"; then
-        print_ok "credential.helper = $cred_current (keychain-backed)"
-    elif [[ "$cred_current" = "$DETECTED_CRED_HELPER" ]]; then
-        print_ok "credential.helper = $cred_current"
-    else
-        print_warn "credential.helper = $cred_current (not a known keychain-backed helper)"
-    fi
+    audit_credential_helpers
 
     print_header "Defaults"
     set_tier preference
@@ -736,82 +1577,391 @@ audit_git_config() {
     set_tier security
 }
 
-audit_precommit_hook() {
-    print_header "Pre-commit Hook"
-
-    local hook_path="${HOOKS_DIR}/pre-commit"
+# Audit one of our scanning hooks (pre-commit or pre-push) in HOOKS_DIR.
+audit_scanning_hook() {
+    local name="$1"
+    local hook_path="${HOOKS_DIR}/${name}"
+    set_tier security
 
     if [[ ! -f "$hook_path" ]]; then
-        print_miss "No pre-commit hook at $hook_path"
-        return
+        print_miss "No ${name} hook at $hook_path"
+        return 0
     fi
-
     if [[ ! -x "$hook_path" ]]; then
-        print_warn "Pre-commit hook exists but is not executable: $hook_path"
-        return
+        print_warn "${name} hook exists but is not executable: $hook_path"
+        return 0
     fi
-
-    if grep -q 'gitleaks' "$hook_path" 2>/dev/null; then
-        if grep -q 'dev-harden.sh' "$hook_path" 2>/dev/null && \
-           ! grep -q 'local_hook' "$hook_path" 2>/dev/null; then
-            print_warn "Pre-commit hook predates repo-local dispatch — re-run without --audit to upgrade"
-        else
-            print_ok "Pre-commit hook with gitleaks at $hook_path"
-        fi
-    else
-        print_warn "Pre-commit hook exists but does not reference gitleaks (user-managed)"
+    # Our own older hooks first: an old pre-push dispatch stub has no
+    # gitleaks scan but is still ours to upgrade, not "user-managed".
+    if hook_dispatches_untrusted "$hook_path"; then
+        print_warn "${name} hook runs ANY repo-local ${name} hook, including one planted in a cloned git dir — re-run without --audit to upgrade to trust-gated dispatch"
+        return 0
     fi
+    if ! grep -q 'gitleaks' "$hook_path" 2>/dev/null; then
+        print_warn "${name} hook exists but does not reference gitleaks (user-managed)"
+        return 0
+    fi
+    if hook_needs_trust_upgrade "$hook_path"; then
+        set_tier hygiene
+        print_warn "${name} hook predates repo-local dispatch — re-run without --audit to upgrade"
+        set_tier security
+        return 0
+    fi
+    print_ok "${name} hook with gitleaks at $hook_path"
+}
 
-    # If hooks are globally redirected, repo-local hooks only keep working
-    # via dispatch stubs
+# git copies <template dir>/config into every repository it creates or clones.
+# A template that sets the hook trust key there opts every new repository in
+# before anyone looked at it, which is exactly what the per-repository opt-in
+# exists to prevent. The template's own hooks are not the concern.
+audit_template_hook_trust() {
+    local template_dir trusted
+    template_dir="${GIT_TEMPLATE_DIR:-$(git_cfg_get init.templateDir)}"
+    template_dir="${template_dir/#\~/$HOME}"
+    [[ -n "$template_dir" ]] && [[ -f "${template_dir}/config" ]] || return 0
+    trusted="$(git config --file "${template_dir}/config" --type=bool --get "$HOOK_TRUST_KEY" 2>/dev/null || true)"
+    [[ "$trusted" == "true" ]] || return 0
+    set_tier hygiene
+    print_warn "Template directory ${template_dir} pre-trusts the hooks of every repository you create or clone (${HOOK_TRUST_KEY} in its config) — remove the key and opt in per repository"
+    set_tier security
+}
+
+# Audit the global hooks directory: the two scanning hooks plus the dispatch
+# stubs that keep trusted repositories' own hooks working.
+audit_global_hooks() {
+    print_header "Global Hooks"
+    audit_scanning_hook pre-commit
+    audit_scanning_hook pre-push
+    audit_template_hook_trust
+
     local hooks_path_cfg
-    hooks_path_cfg="$(git config --global --get core.hooksPath 2>/dev/null || true)"
-    if [[ -n "$hooks_path_cfg" ]]; then
-        local missing=0 name
-        for name in "${DISPATCH_HOOK_NAMES[@]}"; do
-            [[ -f "${HOOKS_DIR}/${name}" ]] || missing=$((missing + 1))
-        done
-        if (( missing > 0 )); then
-            set_tier hygiene
-            print_warn "core.hooksPath is set but ${missing} dispatch stub(s) are missing — repo-local hooks (husky, lefthook, pre-commit framework) will not run"
-            set_tier security
+    hooks_path_cfg="$(git_cfg_get core.hooksPath)"
+    [[ -n "$hooks_path_cfg" ]] || return 0
+
+    local missing=0 untrusted=0 not_executable=0 name f
+    for name in "${DISPATCH_HOOK_NAMES[@]}"; do
+        f="${HOOKS_DIR}/${name}"
+        if [[ ! -f "$f" ]]; then
+            missing=$((missing + 1))
+        elif hook_dispatches_untrusted "$f"; then
+            untrusted=$((untrusted + 1))
+        elif stub_lost_executable_bit "$f"; then
+            not_executable=$((not_executable + 1))
+        fi
+    done
+
+    if (( untrusted > 0 )); then
+        set_tier security
+        print_warn "${untrusted} dispatch stub(s) run ANY repo-local hook, including one planted in a cloned git dir — re-run without --audit to install trust-gated stubs"
+    fi
+    if (( missing > 0 )); then
+        set_tier hygiene
+        print_warn "core.hooksPath is set but ${missing} dispatch stub(s) are missing — trusted repositories' own hooks (lefthook, pre-commit framework) will not run"
+    fi
+    if (( not_executable > 0 )); then
+        set_tier hygiene
+        print_warn "${not_executable} dispatch stub(s) are not executable — git skips them, so trusted repositories' own hooks will not run; re-run without --audit to repair"
+    fi
+    if (( untrusted == 0 && missing == 0 && not_executable == 0 )); then
+        print_ok "Trust-gated dispatch stubs present for ${#DISPATCH_HOOK_NAMES[@]} hook types (opt in per repo: git config ${HOOK_TRUST_KEY} true)"
+    fi
+    set_tier security
+}
+
+# --- Paths other users can write to -----------------------------------------
+#
+# Whoever can write to the global hooks directory, a hook in it, ~/.ssh or a
+# global git config file runs code as this user on the next git or ssh
+# command. Reading is harmless here; only WRITE access by others is flagged.
+
+# True when permission <mode> lets someone other than the owner write. Group
+# write does not count when the owning group is the user's private group (the
+# default on Fedora/Debian-family systems, where umask 002 is normal).
+mode_grants_others_write() {
+    local mode="$1" group="$2" user="$3"
+    local stripped="${mode#"${mode%%[!0]*}"}"
+    [[ -n "$stripped" ]] || stripped=0
+    local low3="${stripped: -3}"
+    (( 8#${low3} & 8#002 )) && return 0
+    (( 8#${low3} & 8#020 )) && [[ "$group" != "$user" ]] && return 0
+    return 1
+}
+
+# Print the name of the group owning <file> (following a symlink).
+file_group() {
+    local f="$1"
+    case "$PLATFORM" in
+        macos) stat -L -f '%Sg' -- "$f" 2>/dev/null || true ;;
+        *)     stat -L -c '%G' -- "$f" 2>/dev/null || true ;;
+    esac
+}
+
+# Paths whose write permission decides what git and ssh execute.
+write_sensitive_paths() {
+    local f
+    for f in "$HOOKS_DIR" "$HOOKS_DIR"/* "$SSH_DIR" "$SSH_CONFIG"; do
+        [[ -e "$f" ]] && printf '%s\n' "$f"
+    done
+    existing_global_gitconfig_files
+}
+
+audit_write_exposure() {
+    print_header "Write Protection"
+    set_tier security
+    WRITE_EXPOSED=()
+
+    # No hard dependency on id(1): with the name unknown, group write simply
+    # counts as exposure.
+    local user path mode
+    user="$(id -un 2>/dev/null || printf '%s' "${USER:-${LOGNAME:-}}")"
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        mode="$(file_mode "$path")" || continue
+        mode_grants_others_write "$mode" "$(file_group "$path")" "$user" || continue
+        print_warn "${path} is writable by other users (mode ${mode}) — they can change what git or ssh runs as you"
+        WRITE_EXPOSED+=("$path")
+    done < <(write_sensitive_paths)
+
+    if (( ${#WRITE_EXPOSED[@]} == 0 )); then
+        print_ok "Hooks, ~/.ssh and git config are writable only by you"
+    fi
+}
+
+# Take write permission away from group and other on the paths the audit
+# flagged. Symlinks and paths owned by someone else are reported, not changed.
+apply_write_protection() {
+    (( ${#WRITE_EXPOSED[@]} > 0 )) || return 0
+
+    print_header "Write Protection"
+    local path
+    for path in "${WRITE_EXPOSED[@]}"; do
+        printf '    chmod go-w %s\n' "$path" >&2
+    done
+    printf '\n' >&2
+    prompt_yn "Remove group/other write permission from these ${#WRITE_EXPOSED[@]} path(s)?" || return 0
+
+    for path in "${WRITE_EXPOSED[@]}"; do
+        if [[ -L "$path" ]] || [[ ! -O "$path" ]]; then
+            print_warn "Skipped ${path}: a symlink or not owned by you — fix it where it is managed"
+            continue
+        fi
+        chmod go-w "$path" 2>/dev/null || print_warn "Skipped ${path}: chmod failed"
+    done
+    print_info "Removed group/other write permission"
+}
+
+# --- Environment overrides --------------------------------------------------
+#
+# A few environment variables silently replace the config-based controls this
+# script sets: GIT_SSL_NO_VERIFY disables TLS checks, GIT_ALLOW_PROTOCOL
+# replaces every protocol.*.allow policy, and GIT_CONFIG_PARAMETERS /
+# GIT_CONFIG_COUNT inject config that outranks ~/.gitconfig. Values are never
+# printed for the config injectors (they can carry tokens).
+
+# Variables checked in the live environment and in shell rc files.
+readonly GIT_ENV_OVERRIDE_VARS=(
+    GIT_SSL_NO_VERIFY GIT_ALLOW_PROTOCOL GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+)
+
+# Config keys whose override would defeat a control dev-harden manages
+# (case-insensitive ERE over key names). Signing is one of those controls:
+# an injected commit.gpgsign=false or a swapped allowed-signers file undoes it.
+readonly GUARDED_CONFIG_ERE='(http\.([^ =]+\.)?sslverify|protocol\.|core\.hookspath|core\.fsmonitor|core\.sshcommand|credential\.|safe\.directory|safe\.barerepository|(transfer|fetch|receive)\.fsckobjects|url\.|(commit|tag)\.gpgsign|tag\.forcesignannotated|gpg\.|user\.signingkey)'
+
+# ssh options that switch off host key verification when passed on the command
+# line, where they outrank ~/.ssh/config (case-insensitive ERE). Seen in
+# GIT_SSH_COMMAND and core.sshCommand, usually pasted from a CI recipe.
+readonly SSH_HOSTKEY_BYPASS_ERE='(stricthostkeychecking[= ]+(no|off)|userknownhostsfile[= ]+/dev/null)'
+
+# Upper bound for walking GIT_CONFIG_KEY_<n> (git itself accepts any count;
+# this only bounds the audit loop on a corrupt value).
+readonly GIT_CONFIG_COUNT_MAX=1000
+
+# Shell startup files that can export the override variables.
+shell_rc_files() {
+    local f
+    for f in "${HOME}/.bashrc" "${HOME}/.bash_profile" "${HOME}/.bash_login" \
+             "${HOME}/.profile" "${HOME}/.zshrc" "${HOME}/.zshenv" \
+             "${HOME}/.zprofile" "${HOME}/.zlogin" \
+             "${XDG_CONFIG_HOME:-${HOME}/.config}/fish/config.fish"; do
+        [[ -f "$f" ]] && printf '%s\n' "$f"
+    done
+    return 0
+}
+
+# Report GIT_ALLOW_PROTOCOL from the live environment. Returns 0 if reported.
+audit_env_allow_protocol() {
+    [[ -n "${GIT_ALLOW_PROTOCOL:-}" ]] || return 1
+    local p risky=""
+    local IFS=':'
+    for p in $GIT_ALLOW_PROTOCOL; do
+        # Listed protocols become "always", submodules included. Only the two
+        # encrypted, authenticated transports are expected here; anything
+        # else (file, ext, git, http, ftp, …) widens the policy.
+        case "$p" in
+            https|ssh|"") ;;
+            *) risky="${risky} ${p}" ;;
+        esac
+    done
+    if [[ -n "$risky" ]]; then
+        print_warn "GIT_ALLOW_PROTOCOL=${GIT_ALLOW_PROTOCOL} replaces every protocol.*.allow policy and allows:${risky}"
+    else
+        print_info "GIT_ALLOW_PROTOCOL=${GIT_ALLOW_PROTOCOL} replaces the protocol.*.allow config (only https and ssh listed)"
+    fi
+    return 0
+}
+
+# True when ssh command line <text> switches off host key verification.
+ssh_command_bypasses_hostkeys() {
+    printf '%s' "$1" | grep -qiE "$SSH_HOSTKEY_BYPASS_ERE"
+}
+
+# Report GIT_SSH_COMMAND from the live environment when it defeats the
+# StrictHostKeyChecking control. A command that only picks a key or a config
+# file is ordinary use and is not mentioned. Returns 0 if reported.
+audit_env_ssh_command() {
+    ssh_command_bypasses_hostkeys "${GIT_SSH_COMMAND:-}" || return 1
+    print_warn "GIT_SSH_COMMAND disables SSH host key verification for every git command (MITM risk) — remove the StrictHostKeyChecking/UserKnownHostsFile options"
+    return 0
+}
+
+# Report injected config (GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT/KEY_n) from
+# the live environment. Only key names are matched; values are never shown.
+# Returns 0 if anything was reported.
+audit_env_injected_config() {
+    local reported=1
+    if [[ -n "${GIT_CONFIG_PARAMETERS:-}" ]]; then
+        reported=0
+        if printf '%s' "$GIT_CONFIG_PARAMETERS" | grep -qiE "$GUARDED_CONFIG_ERE"; then
+            print_warn "GIT_CONFIG_PARAMETERS injects config that overrides security settings (values not shown) — find where it is exported"
         else
-            print_ok "Dispatch stubs present for ${#DISPATCH_HOOK_NAMES[@]} hook types (repo-local hooks keep working)"
+            print_info "GIT_CONFIG_PARAMETERS injects config into every git command (no security-relevant keys)"
         fi
     fi
+
+    local count="${GIT_CONFIG_COUNT:-}"
+    [[ "$count" =~ ^[0-9]+$ ]] || return "$reported"
+    if (( count > GIT_CONFIG_COUNT_MAX )); then
+        reported=0
+        print_warn "GIT_CONFIG_COUNT=${count}: only the first ${GIT_CONFIG_COUNT_MAX} injected keys are inspected"
+        count="$GIT_CONFIG_COUNT_MAX"
+    fi
+    local i var key
+    for (( i = 0; i < count; i++ )); do
+        var="GIT_CONFIG_KEY_${i}"
+        key="${!var:-}"
+        [[ -n "$key" ]] || continue
+        if printf '%s' "$key" | grep -qiE "$GUARDED_CONFIG_ERE"; then
+            reported=0
+            print_warn "${var} overrides $(redact_url_userinfo "$key") for every git command (via GIT_CONFIG_COUNT)"
+        fi
+    done
+    return "$reported"
+}
+
+# Report override variables assigned in shell rc files (persisted overrides).
+# Returns 0 if anything was reported.
+audit_rc_env_overrides() {
+    local reported=1 f var ere
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        for var in "${GIT_ENV_OVERRIDE_VARS[@]}"; do
+            # sh: [export] VAR=…   fish: set [-flags] VAR …   (comments skipped)
+            ere="^([^#]*[[:space:];])?(export[[:space:]]+)?${var}=|^([^#]*[[:space:];])?set[[:space:]]+([^#]*[[:space:]])?${var}([[:space:]]|\$)"
+            scan_quiet "$ere" "$f" || continue
+            reported=0
+            if [[ "$var" == "GIT_SSL_NO_VERIFY" ]]; then
+                set_tier security
+                print_warn "${var} is set in ${f} — git skips TLS certificate checks in every shell (MITM risk)"
+            else
+                set_tier hygiene
+                print_warn "${var} is set in ${f} — it overrides git config in every shell; review it"
+            fi
+        done
+        if scan_quiet -i "GIT_SSH_COMMAND.*${SSH_HOSTKEY_BYPASS_ERE}" "$f"; then
+            reported=0
+            set_tier security
+            print_warn "GIT_SSH_COMMAND in ${f} disables SSH host key verification in every shell (MITM risk)"
+        fi
+    done <<EOF
+$(shell_rc_files)
+EOF
+    set_tier security
+    return "$reported"
+}
+
+audit_git_env_overrides() {
+    print_header "Environment Overrides"
+    set_tier security
+    local found=false
+
+    # git checks only that the variable EXISTS (getenv), so even an empty
+    # value disables verification.
+    if [[ -n "${GIT_SSL_NO_VERIFY+set}" ]]; then
+        print_warn "GIT_SSL_NO_VERIFY is set in this environment — git skips TLS certificate checks (MITM risk)"
+        found=true
+    fi
+    audit_env_allow_protocol && found=true
+    audit_env_ssh_command && found=true
+    audit_env_injected_config && found=true
+    audit_rc_env_overrides && found=true
+
+    # Informational: the audit (and git) read relocated or skipped files.
+    if [[ -n "${GIT_CONFIG_GLOBAL:-}" ]]; then
+        print_info "GIT_CONFIG_GLOBAL relocates the global config to ${GIT_CONFIG_GLOBAL}"
+    fi
+    if [[ -n "${GIT_CONFIG_SYSTEM:-}" ]]; then
+        print_info "GIT_CONFIG_SYSTEM relocates the system config to ${GIT_CONFIG_SYSTEM}"
+    fi
+    if is_truthy "${GIT_CONFIG_NOSYSTEM:-}"; then
+        print_info "GIT_CONFIG_NOSYSTEM is set — the system gitconfig is ignored"
+    fi
+
+    [[ "$found" == true ]] || print_ok "No environment overrides of git security settings"
+}
+
+# Path of the global gitignore git actually reads: core.excludesFile when set,
+# otherwise git's built-in default $XDG_CONFIG_HOME/git/ignore. A user who
+# relies on the default has a working gitignore with the key unset.
+global_gitignore_path() {
+    local configured
+    configured="$(git_cfg_get core.excludesFile)"
+    if [[ -n "$configured" ]]; then
+        printf '%s' "${configured/#\~/$HOME}"
+        return 0
+    fi
+    printf '%s' "${XDG_CONFIG_HOME:-${HOME}/.config}/git/ignore"
+}
+
+# True when <file> ignores the two patterns that catch most leaked secrets.
+gitignore_has_secret_patterns() {
+    local file="$1"
+    grep -q '\.env' "$file" 2>/dev/null && grep -q '\*\.pem' "$file" 2>/dev/null
 }
 
 audit_global_gitignore() {
     print_header "Global Gitignore"
+    set_tier security
 
-    local excludes_file
-    excludes_file="$(git config --global --get core.excludesFile 2>/dev/null || true)"
+    local configured path label
+    configured="$(git_cfg_get core.excludesFile)"
+    path="$(global_gitignore_path)"
+    label="core.excludesFile = ${configured}"
+    [[ -n "$configured" ]] || label="core.excludesFile unset (git default: ${path})"
 
-    if [[ -z "$excludes_file" ]]; then
-        print_miss "core.excludesFile (no global gitignore configured)"
-        return
+    if [[ ! -f "$path" ]]; then
+        if [[ -n "$configured" ]]; then
+            print_warn "${label} (file does not exist)"
+        else
+            print_miss "core.excludesFile (no global gitignore configured)"
+        fi
+        return 0
     fi
 
-    # Expand tilde
-    local expanded_path
-    expanded_path="${excludes_file/#\~/$HOME}"
-
-    if [[ ! -f "$expanded_path" ]]; then
-        print_warn "core.excludesFile = $excludes_file (file does not exist)"
-        return
-    fi
-
-    # Check for key security patterns
-    local has_security_patterns=false
-    if grep -q '\.env' "$expanded_path" 2>/dev/null && \
-       grep -q '\*\.pem' "$expanded_path" 2>/dev/null; then
-        has_security_patterns=true
-    fi
-
-    if [[ "$has_security_patterns" = true ]]; then
-        print_ok "core.excludesFile = $excludes_file (contains security patterns)"
+    if gitignore_has_secret_patterns "$path"; then
+        print_ok "${label} (contains security patterns)"
     else
-        print_warn "core.excludesFile = $excludes_file (lacks secret patterns: .env, *.pem, *.key — consider adding them)"
+        print_warn "${label} (lacks secret patterns: .env, *.pem, *.key — re-run without --audit to append them)"
     fi
 }
 
@@ -830,19 +1980,21 @@ audit_global_gitignore() {
 # 4-digit octal string, so the caller can WARN and skip the permission check
 # while still reporting the finding. Linux uses `stat -c '%a'`; macOS/BSD uses
 # `stat -f '%Lp'` (BSD %Lp emits no leading zero — handled by FR3 base-8 mask).
+# -L follows a symlink: the mode that matters is the target's, a link's own
+# mode is meaningless (777 on Linux, 755 on macOS).
 file_mode() {
     local f="$1"
     local mode=""
     case "$PLATFORM" in
         macos)
-            mode="$(stat -f '%Lp' -- "$f" 2>/dev/null || true)"
+            mode="$(stat -L -f '%Lp' -- "$f" 2>/dev/null || true)"
             ;;
         linux)
-            mode="$(stat -c '%a' -- "$f" 2>/dev/null || true)"
+            mode="$(stat -L -c '%a' -- "$f" 2>/dev/null || true)"
             ;;
         *)
             # Best-effort for an undetected platform: try GNU then BSD form.
-            mode="$(stat -c '%a' -- "$f" 2>/dev/null || stat -f '%Lp' -- "$f" 2>/dev/null || true)"
+            mode="$(stat -L -c '%a' -- "$f" 2>/dev/null || stat -L -f '%Lp' -- "$f" 2>/dev/null || true)"
             ;;
     esac
     if [[ ! "$mode" =~ ^[0-7]{3,4}$ ]]; then
@@ -856,8 +2008,9 @@ file_mode() {
 # non-zero result records a hygiene finding "<path> is mode <NNN> (group/other
 # readable)" and adds the file to SECRET_PERM_FLAGGED for the apply phase.
 # stat failure → WARN and skip (the finding itself is already reported by the
-# caller). Symlinks are still evaluated for reporting, but the apply phase
-# (secret_perm_apply) re-checks and skips links/dirs/not-owned targets.
+# caller). A symlink is judged by its target's mode and reported, but never
+# queued: the apply phase does not chmod through links (the target belongs to
+# a dotfile manager or the Nix store).
 secret_perm_check() {
     local f="$1"
     # Only regular files have meaningful 600-able perms; directories (e.g. the
@@ -879,6 +2032,10 @@ secret_perm_check() {
     local low3="${stripped: -3}"
     if (( 8#${low3} & 8#77 )); then
         set_tier hygiene
+        if [[ -L "$f" ]]; then
+            print_warn "${f} is a symlink to a file of mode ${mode} (group/other readable) — tighten it where the target is managed"
+            return 0
+        fi
         print_warn "${f} is mode ${mode} (group/other readable)"
         # De-duplicate: a file can be surfaced by multiple detection methods.
         local seen
@@ -916,44 +2073,25 @@ secret_report_exists() {
     secret_record_finding "$advisor_key" "$file"
 }
 
-# Emit a content-gated finding: present AND scan_quiet matches <ere>. The
-# content scan is gated behind [ ! -L ] so it is never pointed at a symlink
-# (which would read through to the target). Per spec FR1 "Symlinks" and the
-# Edge Cases table, a fixed-path entry that is a symlink is STILL reported (by
-# its link path, at its tier) so a real symlinked credential file is never
-# silently dropped; only the content scan is skipped for the link.
+# Emit a content-gated finding: present AND scan_quiet matches <ere>. A
+# fixed-path entry that is a symlink is read through, like the tool that owns
+# the file does: dotfile managers (Home Manager, Stow, chezmoi) symlink these
+# paths, and reporting a link without looking would flag every clean one.
+# Only the bounded $HOME walk refuses to follow links.
 # Usage: secret_report_content [-i] <tier> <kind> <file> <ere> <advisor-key>
 secret_report_content() {
-    local ignore_case=false
+    local scan_flags=()
     if [[ "$1" == "-i" ]]; then
-        ignore_case=true
+        scan_flags=(-i)
         shift
     fi
     local tier="$1" kind="$2" file="$3" ere="$4" advisor_key="$5"
     [[ -f "$file" ]] || return 0
-    if [[ -L "$file" ]]; then
-        # Report the link path without reading through it (no content scan).
-        set_tier "$tier"
-        print_warn "${kind}: ${file}"
-        secret_perm_check "$file"
-        secret_record_finding "$advisor_key" "$file"
-        return 0
-    fi
-    if [[ "$ignore_case" == true ]]; then
-        if scan_quiet -i "$ere" "$file"; then
-            set_tier "$tier"
-            print_warn "${kind}: ${file}"
-            secret_perm_check "$file"
-            secret_record_finding "$advisor_key" "$file"
-        fi
-    else
-        if scan_quiet "$ere" "$file"; then
-            set_tier "$tier"
-            print_warn "${kind}: ${file}"
-            secret_perm_check "$file"
-            secret_record_finding "$advisor_key" "$file"
-        fi
-    fi
+    scan_quiet ${scan_flags[@]+"${scan_flags[@]}"} "$ere" "$file" || return 0
+    set_tier "$tier"
+    print_warn "${kind}: ${file}"
+    secret_perm_check "$file"
+    secret_record_finding "$advisor_key" "$file"
 }
 
 # Docker registry auth: a non-empty embedded "auth" string AND no external
@@ -962,14 +2100,6 @@ secret_report_content() {
 secret_report_docker() {
     local file="${HOME}/.docker/config.json"
     [[ -f "$file" ]] || return 0
-    if [[ -L "$file" ]]; then
-        # Symlink: report the link path without reading through it.
-        set_tier security
-        print_warn "Docker registry auth (recoverable by any local process): ${file}"
-        secret_perm_check "$file"
-        secret_record_finding "config:docker" "$file"
-        return 0
-    fi
     if scan_quiet '"auth":[[:space:]]*"[^"]' "$file" \
         && ! scan_quiet '(credsStore|credHelpers)' "$file"; then
         set_tier security
@@ -986,14 +2116,6 @@ secret_report_docker() {
 secret_report_json_marker() {
     local file="$1"
     [[ -f "$file" ]] || return 0
-    if [[ -L "$file" ]]; then
-        # Symlink: report the link path without reading through it.
-        set_tier security
-        print_warn "GCP service-account key: ${file}"
-        secret_perm_check "$file"
-        secret_record_finding "config:gcloud" "$file"
-        return 0
-    fi
     if scan_quiet '"type"[[:space:]]*:[[:space:]]*"service_account"' "$file" \
         && scan_quiet '"private_key"' "$file"; then
         set_tier security
@@ -1011,7 +2133,6 @@ audit_secret_assign_files() {
     for f in "${HOME}/.zshrc" "${HOME}/.bashrc" "${HOME}/.bash_profile" \
              "${HOME}/.profile" "${HOME}/.zshenv"; do
         [[ -f "$f" ]] || continue
-        [[ ! -L "$f" ]] || continue
         if scan_quiet -i "$SECRET_ASSIGN_ERE" "$f"; then
             set_tier hygiene
             print_warn "secret-shaped assignment in ${f}"
@@ -1019,6 +2140,197 @@ audit_secret_assign_files() {
             secret_record_finding "env-dotfile" "$f"
         fi
     done
+}
+
+# --- CLI login stores (v1.1) ------------------------------------------------
+#
+# Cloud and deploy CLIs that persist login tokens in plaintext files by
+# default. Each detection is content-gated on a NON-EMPTY credential value,
+# because logout usually leaves the key behind with an empty value. Paths and
+# markers come from each tool's own source (see docs/REASONING.md).
+
+# Non-empty rows in a SQLite table (prints the count, 0 when unknown). Only a
+# count is selected; no credential value is ever read. Without the sqlite3
+# CLI a non-empty file counts as one row.
+sqlite_row_count() {
+    local db="$1" table="$2" count
+    [[ -s "$db" ]] || { printf '0'; return 0; }
+    if ! command -v sqlite3 >/dev/null 2>&1; then
+        printf '1'
+        return 0
+    fi
+    count="$(sqlite3 -readonly "$db" "SELECT count(*) FROM ${table};" 2>/dev/null || true)"
+    [[ "$count" =~ ^[0-9]+$ ]] || count=1
+    printf '%s' "$count"
+}
+
+# gcloud keeps refresh tokens and service-account keys in credentials.db and
+# short-lived access tokens in access_tokens.db (plaintext SQLite, no keyring
+# support). CLOUDSDK_CONFIG relocates the directory; XDG is not honoured.
+audit_gcloud_store() {
+    local dir="${CLOUDSDK_CONFIG:-${HOME}/.config/gcloud}"
+    secret_report_exists security "GCP application-default credentials" "${dir}/application_default_credentials.json" config:gcloud
+
+    if (( $(sqlite_row_count "${dir}/credentials.db" credentials) > 0 )); then
+        set_tier security
+        print_warn "gcloud CLI credentials (refresh tokens / keys, plaintext SQLite): ${dir}/credentials.db"
+        secret_perm_check "${dir}/credentials.db"
+        secret_record_finding "config:gcloud-login" "${dir}/credentials.db"
+    fi
+    if (( $(sqlite_row_count "${dir}/access_tokens.db" access_tokens) > 0 )); then
+        set_tier hygiene
+        print_warn "gcloud CLI access tokens (short-lived, plaintext SQLite): ${dir}/access_tokens.db"
+        secret_perm_check "${dir}/access_tokens.db"
+        secret_record_finding "config:gcloud-login" "${dir}/access_tokens.db"
+    fi
+
+    # GCP service-account JSON in the legacy credentials dir (json-marker).
+    local legacy_dir="${dir}/legacy_credentials"
+    if [[ -d "$legacy_dir" ]]; then
+        local jf
+        for jf in "$legacy_dir"/*/adc.json "$legacy_dir"/*.json; do
+            secret_report_json_marker "$jf"
+        done
+    fi
+}
+
+# rclone.conf is plaintext unless rclone's own config encryption is on (the
+# first non-comment line is then RCLONE_ENCRYPT_V0:). Its pass/password values
+# are only obscured, which rclone itself can reverse.
+audit_rclone_config() {
+    local f
+    for f in "${RCLONE_CONFIG:-${XDG_CONFIG_HOME:-${HOME}/.config}/rclone/rclone.conf}" "${HOME}/.rclone.conf"; do
+        [[ -f "$f" ]] || continue
+        scan_quiet '^RCLONE_ENCRYPT_V0:' "$f" && continue
+        secret_report_content security "rclone remote credentials (unencrypted rclone.conf)" "$f" \
+            '^[[:space:]]*(token|pass|password|secret_access_key|client_secret|key)[[:space:]]*=[[:space:]]*[^[:space:]]' config:rclone
+    done
+}
+
+# Print the wrangler config dir: the legacy ~/.wrangler wins when it exists.
+wrangler_config_dir() {
+    if [[ -d "${HOME}/.wrangler" ]]; then
+        printf '%s' "${HOME}/.wrangler/config"
+    elif [[ "$PLATFORM" == "macos" ]]; then
+        printf '%s' "${XDG_CONFIG_HOME:-${HOME}/Library/Preferences}/.wrangler/config"
+    else
+        printf '%s' "${XDG_CONFIG_HOME:-${HOME}/.config}/.wrangler/config"
+    fi
+}
+
+audit_cloud_cli_tokens() {
+    local azure_dir="${AZURE_CONFIG_DIR:-${HOME}/.azure}"
+    secret_report_content security "Azure CLI token cache (plaintext on macOS/Linux)" "${azure_dir}/msal_token_cache.json" '"secret"[[:space:]]*:[[:space:]]*"[^"]' config:azure
+    secret_report_content security "Azure CLI service principal secret" "${azure_dir}/service_principal_entries.json" '"client_secret"[[:space:]]*:[[:space:]]*"[^"]' config:azure
+    secret_report_content security "Azure CLI legacy token cache" "${azure_dir}/accessTokens.json" '"(refreshToken|accessToken)"[[:space:]]*:[[:space:]]*"[^"]' config:azure
+
+    secret_report_content security "HashiCorp Vault token" "${HOME}/.vault-token" '[^[:space:]]' plugin:vault
+
+    audit_rclone_config
+
+    local wdir tf
+    wdir="$(wrangler_config_dir)"
+    for tf in "$wdir"/*.toml; do
+        secret_report_content security "Cloudflare wrangler token" "$tf" '^[[:space:]]*(oauth_token|refresh_token|api_token)[[:space:]]*=[[:space:]]*"[^"]' config:wrangler
+    done
+
+    local netlify_cfg vercel_dir
+    if [[ "$PLATFORM" == "macos" ]]; then
+        netlify_cfg="${HOME}/Library/Preferences/netlify/config.json"
+        vercel_dir="${XDG_DATA_HOME:-${HOME}/Library/Application Support}/com.vercel.cli"
+    else
+        netlify_cfg="${XDG_CONFIG_HOME:-${HOME}/.config}/netlify/config.json"
+        vercel_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/com.vercel.cli"
+    fi
+    local nf
+    for nf in "$netlify_cfg" "${HOME}/.netlify/config.json"; do
+        secret_report_content security "Netlify CLI token" "$nf" '"token"[[:space:]]*:[[:space:]]*"[^"]' config:netlify
+    done
+    local vf
+    for vf in "${vercel_dir}/auth.json" "${HOME}/.now/auth.json"; do
+        secret_report_content security "Vercel CLI token" "$vf" '"(token|refreshToken)"[[:space:]]*:[[:space:]]*"[^"]' plugin:vercel
+    done
+
+    secret_report_content security "Fly.io flyctl token" "${FLY_CONFIG_DIR:-${HOME}/.fly}/config.yml" "^[[:space:]]*access_token:[[:space:]]*[\"']?[^\"'[:space:]]" config:fly
+}
+
+# Credentials embedded in the global git config: a password in a URL (url.*
+# insteadOf rewrites, remotes), an Authorization http.extraHeader, or a
+# literal password/token echoed by an inline "!" credential helper. git sends
+# these on every matching request and the file is rarely treated as secret.
+readonly GITCONFIG_SECRET_ERE='://[^/[:space:]@:]+:[^@/[:space:]]+@|extraheader[[:space:]]*=.*(authorization|bearer|basic |private-token|token)|helper[[:space:]]*=[[:space:]]*"?!.*(password|token|secret)[[:space:]]*=[[:space:]]*[^$[:space:]"]'
+
+# Print the files named by include.path / includeIf.<cond>.path in config
+# file <file>, one per line: ~ expanded, relative paths resolved next to the
+# including file (git's rule). One level only, like the SSH Include handling.
+# Conditional includes are listed whatever their condition: work-only configs
+# are where tokens in URLs tend to live.
+gitconfig_included_files() {
+    local file="$1" entry path
+    while IFS= read -r -d '' entry; do
+        path="${entry#*$'\n'}"
+        path="${path/#\~/$HOME}"
+        [[ "$path" == /* ]] || path="$(dirname "$file")/${path}"
+        printf '%s\n' "$path"
+    done < <(git config --file "$file" -z --get-regexp '^include(if\..+)?\.path$' 2>/dev/null || true)
+}
+
+# Global git config files plus the files they include, without duplicates.
+gitconfig_secret_scan_files() {
+    local f included seen=""
+    while IFS= read -r f; do
+        [[ -f "$f" ]] || continue
+        printf '%s\n' "$f"
+        seen="${seen}|${f}|"
+        while IFS= read -r included; do
+            [[ -f "$included" ]] || continue
+            [[ "$seen" == *"|${included}|"* ]] && continue
+            printf '%s\n' "$included"
+            seen="${seen}|${included}|"
+        done < <(gitconfig_included_files "$f")
+    done < <(global_gitconfig_files)
+}
+
+audit_gitconfig_secrets() {
+    local f
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        secret_report_content -i security "git config with embedded credentials (URL password, auth header or inline helper secret)" "$f" "$GITCONFIG_SECRET_ERE" gitconfig
+    done <<EOF
+$(gitconfig_secret_scan_files)
+EOF
+}
+
+# Well-known token shapes (GitHub, GitLab, AWS access key id, Slack). Used
+# only for shell history, where secrets get pasted on the command line.
+readonly TOKEN_SHAPE_ERE='(ghp_|gho_|ghu_|ghs_|ghr_)[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|glpat-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[abpors]-[A-Za-z0-9-]{10,}'
+
+# Shell history files, including macOS Terminal per-session histories.
+shell_history_files() {
+    local f
+    for f in "${HOME}/.bash_history" "${HOME}/.zsh_history" "${HOME}/.zhistory" \
+             "${XDG_DATA_HOME:-${HOME}/.local/share}/fish/fish_history" \
+             "${HOME}"/.zsh_sessions/*.history "${HOME}"/.bash_sessions/*.history; do
+        [[ -f "$f" ]] && printf '%s\n' "$f"
+    done
+    return 0
+}
+
+# Secrets pasted on the command line survive in shell history. Heuristic,
+# hygiene tier, reported per file without showing the matching line.
+audit_shell_history() {
+    local f
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        if scan_quiet "$TOKEN_SHAPE_ERE" "$f" || scan_quiet -i "$SECRET_ASSIGN_ERE" "$f"; then
+            set_tier hygiene
+            print_warn "secret-shaped string in shell history: ${f}"
+            secret_perm_check "$f"
+            secret_record_finding "history" "$f"
+        fi
+    done <<EOF
+$(shell_history_files)
+EOF
 }
 
 # Fixed prune allowlist for the FR2 walk (directory basenames). This is a
@@ -1087,15 +2399,13 @@ secret_walk_find() {
         2>/dev/null
 }
 
-# Classify and report a single walked candidate file. .env / .env.* (excluding
-# *.example/*.sample/*.template/*.dist) are hygiene-tier "exists" findings;
-# *.json files are run through the FR1 json-marker method (security tier) so
-# only genuine GCP service-account keys are reported. Content scans are gated
-# behind [ ! -L ] inside secret_report_json_marker.
+# Classify and report a single walked candidate file. .env / .env.*
+# (excluding *.example/*.sample/*.template/*.dist) are hygiene-tier "exists"
+# findings. *.json files are returned (status 2) for the batched json-marker
+# pass so only genuine GCP service-account keys are reported.
 secret_walk_classify() {
     local f="$1"
-    local base
-    base="$(basename -- "$f")"
+    local base="${f##*/}"
     case "$base" in
         *.example|*.sample|*.template|*.dist)
             return 0
@@ -1107,16 +2417,63 @@ secret_walk_classify() {
             secret_record_finding "env-dotfile" "$f"
             ;;
         *.json)
-            secret_report_json_marker "$f"
+            return 2
             ;;
     esac
+    return 0
+}
+
+# Read NUL-delimited file paths on stdin and print, NUL-delimited, those whose
+# content matches <ere>. One scanner process per batch instead of one per
+# file. /dev/null is always passed so an empty batch never scans the cwd.
+scan_files_matching() {
+    local ere="$1"
+    if command -v rg >/dev/null 2>&1; then
+        LC_ALL=C xargs -0 rg --files-with-matches --null --no-config -e "$ere" -- /dev/null 2>/dev/null || true
+    else
+        LC_ALL=C xargs -0 grep -lE --null -e "$ere" -- /dev/null 2>/dev/null || true
+    fi
+}
+
+# Batched FR1 json-marker pass over walked *.json files (NUL-delimited on
+# stdin): service_account type marker first, then private_key on the matches.
+secret_report_json_batch() {
+    local f
+    while IFS= read -r -d '' f; do
+        [[ -n "$f" ]] || continue
+        if scan_quiet '"private_key"' "$f"; then
+            set_tier security
+            print_warn "GCP service-account key: ${f}"
+            secret_perm_check "$f"
+            secret_record_finding "config:gcloud" "$f"
+        fi
+    done < <(scan_files_matching '"type"[[:space:]]*:[[:space:]]*"service_account"')
+}
+
+# True when the $HOME walk already covered canonical file path <canon>: it
+# lies under the canonical $HOME, within <maxdepth>, and outside pruned dirs.
+secret_walk_covers() {
+    local canon="$1" home_canon="$2" maxdepth="$3"
+    local rel="${canon#"${home_canon}"/}"
+    [[ "$rel" != "$canon" ]] || return 1
+    local dir_part="${rel%/*}" slashes="${rel//[!\/]/}"
+    (( ${#slashes} + 1 <= maxdepth )) || return 1
+    [[ "$dir_part" != "$rel" ]] || return 0
+    local seg prune
+    local IFS='/'
+    for seg in $dir_part; do
+        for prune in "${SECRET_WALK_PRUNE_DIRS[@]}"; do
+            [[ "$seg" == "$prune" ]] && return 1
+        done
+    done
+    return 0
 }
 
 # FR2 bounded walk: a single NUL-safe find over $HOME (to the configured depth)
 # plus the current working directory's direct children (depth 0, even outside
-# $HOME). Findings are de-duplicated by canonical path so a file reachable by
-# both passes is reported once. Prints the [INFO] coverage line naming the
-# depth and pruned dirs (no silent caps).
+# $HOME). A cwd file the $HOME walk already covered is skipped, so nothing is
+# reported twice. JSON candidates are scanned in one batch at the end. Prints
+# the [INFO] coverage line naming the depth and pruned dirs (no silent caps).
 audit_secret_walk() {
     local maxdepth=$(( SCAN_DEPTH + 1 ))
 
@@ -1131,36 +2488,31 @@ audit_secret_walk() {
     done
     print_info "scanned ~/ to depth ${SCAN_DEPTH}; skipped ${pruned_list}"
 
-    # Track already-reported canonical paths to de-duplicate the $HOME walk and
-    # the cwd scan. Newline-delimited; canonical paths never contain newlines
-    # because realpath/pwd resolve to existing directories.
-    local seen=$'\n'
-    local f canon
-
-    # 1. $HOME walk to maxdepth = SCAN_DEPTH + 1.
+    local json_files=() f status
+    # 1. $HOME walk to maxdepth = SCAN_DEPTH + 1. find never follows symlinks,
+    #    so every path it emits is unique.
     while IFS= read -r -d '' f; do
-        canon="$(canonical_path "$f")"
-        case "$seen" in
-            *$'\n'"$canon"$'\n'*) continue ;;
-        esac
-        seen="${seen}${canon}"$'\n'
-        secret_walk_classify "$f"
+        status=0
+        secret_walk_classify "$f" || status=$?
+        (( status == 2 )) && json_files+=("$f")
     done < <(secret_walk_find "$HOME" "$maxdepth")
 
     # 2. Current working directory's direct children (depth 0), even if outside
     #    $HOME, so a developer running inside a checked-out repo sees its .env.
-    local cwd
+    local cwd home_canon
     cwd="$(pwd 2>/dev/null || true)"
+    home_canon="$(canonical_path "$HOME")"
     if [[ -n "$cwd" ]]; then
         while IFS= read -r -d '' f; do
-            canon="$(canonical_path "$f")"
-            case "$seen" in
-                *$'\n'"$canon"$'\n'*) continue ;;
-            esac
-            seen="${seen}${canon}"$'\n'
-            secret_walk_classify "$f"
+            secret_walk_covers "$(canonical_path "$f")" "$home_canon" "$maxdepth" && continue
+            status=0
+            secret_walk_classify "$f" || status=$?
+            (( status == 2 )) && json_files+=("$f")
         done < <(secret_walk_find "$cwd" 1)
     fi
+
+    (( ${#json_files[@]} > 0 )) || return 0
+    secret_report_json_batch < <(printf '%s\0' "${json_files[@]}")
 }
 
 audit_secret_inventory() {
@@ -1176,8 +2528,10 @@ audit_secret_inventory() {
 
     # --- Clear-cut credentials (tier = security) ---------------------------
     secret_report_exists security "git credentials (plaintext)" "${HOME}/.git-credentials" cred-helper
-    secret_report_content security "AWS static keys" "${HOME}/.aws/credentials" 'aws_secret_access_key' plugin:aws
-    secret_report_exists security "GCP application-default credentials" "${HOME}/.config/gcloud/application_default_credentials.json" config:gcloud
+    secret_report_content security "AWS static keys" "${AWS_SHARED_CREDENTIALS_FILE:-${HOME}/.aws/credentials}" '^[[:space:]]*aws_secret_access_key[[:space:]]*=[[:space:]]*[^[:space:]]' plugin:aws
+    # botocore also honours static keys placed in a profile of ~/.aws/config.
+    secret_report_content security "AWS static keys in config" "${AWS_CONFIG_FILE:-${HOME}/.aws/config}" '^[[:space:]]*aws_secret_access_key[[:space:]]*=[[:space:]]*[^[:space:]]' plugin:aws
+    audit_gcloud_store
     secret_report_content security "DigitalOcean token" "${HOME}/.config/doctl/config.yaml" 'access-token:' generic
     secret_report_exists security "Terraform Cloud token" "${HOME}/.terraform.d/credentials.tfrc.json" plugin:terraform
     secret_report_content security "Terraform Cloud token" "${HOME}/.terraformrc" 'credentials' plugin:terraform
@@ -1199,19 +2553,14 @@ audit_secret_inventory() {
     secret_report_exists security "MySQL login-path (recoverable by any local process)" "${HOME}/.mylogin.cnf" generic
     secret_report_exists security "Network credentials (.netrc)" "${HOME}/.netrc" cred-helper
 
-    # GCP service-account JSON in the fixed gcloud legacy dir (json-marker).
-    local legacy_dir="${HOME}/.config/gcloud/legacy_credentials"
-    if [[ -d "$legacy_dir" ]]; then
-        local jf
-        for jf in "$legacy_dir"/*/adc.json "$legacy_dir"/*.json; do
-            secret_report_json_marker "$jf"
-        done
-    fi
+    audit_cloud_cli_tokens
+    audit_gitconfig_secrets
 
     # --- Noisy / heuristic credentials (tier = hygiene) --------------------
     secret_report_content hygiene "NuGet password" "${HOME}/.config/NuGet/NuGet.Config" 'ClearTextPassword' generic
     secret_report_content hygiene "Gradle properties" "${HOME}/.gradle/gradle.properties" '(password|signing\.(key|password)|apiKey)' generic
     audit_secret_assign_files
+    audit_shell_history
 
     # --- Bounded .env / scanned-JSON walk (FR2) ----------------------------
     audit_secret_walk
@@ -1300,10 +2649,8 @@ op_install_hint() {
 # pattern like `.env` or `*.json` listed there is recognised.
 secret_gitignored_suffix() {
     local path="$1"
-    local excludes_file expanded base
-    excludes_file="$(git config --global --get core.excludesFile 2>/dev/null || true)"
-    [[ -n "$excludes_file" ]] || return 0
-    expanded="${excludes_file/#\~/$HOME}"
+    local expanded base
+    expanded="$(global_gitignore_path)"
     [[ -f "$expanded" ]] || return 0
     base="$(basename -- "$path")"
     # Match the literal basename (e.g. `.env`) anywhere in a gitignore line,
@@ -1352,6 +2699,27 @@ secret_advisor_config_example() {
         gcloud)
             printf '    op document create %s   # store the service-account JSON as a vault document, then remove the file\n' "$qpath" >&2
             ;;
+        gcloud-login)
+            printf '    gcloud has no keyring mode: prefer short sessions (gcloud auth revoke when done)\n' >&2
+            printf '    or service-account impersonation over long-lived keys; %s stays plaintext\n' "$qpath" >&2
+            ;;
+        azure)
+            printf '    op run --env-file=azure.env -- az login --service-principal ...   # secret as op:// ref\n' >&2
+            printf '    then az logout to clear %s\n' "$qpath" >&2
+            ;;
+        rclone)
+            printf '    rclone config   # s) Set configuration password — encrypts %s\n' "$qpath" >&2
+            printf '    export RCLONE_PASSWORD_COMMAND="op read op://vault/rclone/password"\n' >&2
+            ;;
+        wrangler)
+            printf '    op run -- wrangler deploy   # with CLOUDFLARE_API_TOKEN=op://vault/item/token; then wrangler logout\n' >&2
+            ;;
+        netlify)
+            printf '    op run -- netlify deploy   # with NETLIFY_AUTH_TOKEN=op://vault/item/token; then netlify logout\n' >&2
+            ;;
+        fly)
+            printf '    op run -- fly deploy   # with FLY_API_TOKEN=op://vault/item/token; then fly auth logout\n' >&2
+            ;;
         *)
             printf '    op inject -i %s.tpl -o %s\n' "$qpath" "$qpath" >&2
             ;;
@@ -1384,8 +2752,9 @@ secret_advisor() {
     # The two-step model, shown once: move each secret INTO 1Password, then use
     # op to make it available where it's needed (so no plaintext stays on disk).
     print_info "Move each secret into 1Password, then reference it with op — never commit plaintext:"
-    printf '    1. Store:  op item create --category "API Credential" --title "NAME" \\\n' >&2
-    printf '                 "credential=PASTE_SECRET_HERE"      # or paste it in the 1Password app\n' >&2
+    printf '    1. Store:  read -rs SECRET    # paste it: not echoed, not saved in shell history\n' >&2
+    print_op_stdin_create "NAME" "       "
+    printf '               (or paste it into the 1Password app)\n' >&2
     printf '    2. Use:    op read "op://vault/NAME/credential"  # fetch one value on demand\n' >&2
     printf '               op run --env-file=prod.env -- your-cmd  # inject many as env vars\n' >&2
     printf '               op inject -i config.tpl -o config       # render a config file\n' >&2
@@ -1441,6 +2810,17 @@ secret_advisor() {
                 printf '    op run --env-file=%s -- your-command   # values as op://vault/item/field\n' "$qpath" >&2
                 printf '    or import it as a 1Password Environment (Developer → Environments)\n' >&2
                 ;;
+            gitconfig)
+                print_info "$(printf 'git config: move embedded credentials out of %s' "$(printf '%q' "$path")")"
+                printf '    Drop user:password@ from URLs and http.extraHeader auth; let a keychain\n' >&2
+                printf '    credential helper prompt once, or use op plugin init gh for GitHub tokens.\n' >&2
+                printf '    Rotate the token afterwards: it was readable by anything that reads ~/.gitconfig.\n' >&2
+                ;;
+            history)
+                print_info "$(printf 'shell history: %s contains a secret-shaped string' "$(printf '%q' "$path")")"
+                printf '    Rotate the secret, delete the line from the history file, and prefix\n' >&2
+                printf '    sensitive commands with a space (HISTCONTROL=ignorespace / setopt HIST_IGNORE_SPACE).\n' >&2
+                ;;
             agent-key)
                 print_info "SSH/GPG keys: ${path}"
                 printf '    Use the agent-backed key path (run dev-harden.sh and accept the\n' >&2
@@ -1458,6 +2838,18 @@ secret_advisor() {
     fi
 }
 
+# Print an `op item create` line that reads the item from stdin, filled by the
+# bash builtin printf: the secret never appears in any process's argv (unlike
+# an "credential=..." assignment argument) or in shell history.
+print_op_stdin_create() {
+    local title="$1" indent="$2"
+    # shellcheck disable=SC2016 # Intentional: prints literal shell code for the user to run
+    printf '%s    SECRET=${SECRET//\\\\/\\\\\\\\}; SECRET=${SECRET//\\\"/\\\\\\\"}   # JSON-escape \\ and "\n' "$indent" >&2
+    # shellcheck disable=SC2016 # Intentional: prints a literal "$SECRET" for the user to run
+    printf '%s    printf '\''{"title":"%s","category":"API_CREDENTIAL","fields":[{"id":"credential","type":"CONCEALED","value":"%%s"}]}'\'' "$SECRET" \\\n' "$indent" "$title" >&2
+    printf '%s      | op item create - && unset SECRET\n' "$indent" >&2
+}
+
 # Generic 1Password principle for a credential with no dedicated plugin or
 # config-template path: store it in a vault and reference it via op://.
 secret_advisor_generic() {
@@ -1466,7 +2858,8 @@ secret_advisor_generic() {
     qpath="$(printf '%q' "$path")"
     title="$(basename -- "$path")"
     print_info "$(printf 'credential: store in 1Password, reference via op://%s' "$(secret_gitignored_suffix "$path")")"
-    printf '    store:  op item create --category "API Credential" --title "%s" "credential=..."\n' "$title" >&2
+    printf '    store:  read -rs SECRET   # paste it: not echoed, not saved in shell history\n' >&2
+    print_op_stdin_create "$title" "    "
     printf '    use:    op read "op://vault/%s/credential"   # then delete %s\n' "$title" "$qpath" >&2
 }
 
@@ -1653,8 +3046,8 @@ EOF
 
 # List modern-algorithm public keys held by ALL reachable agents, deduplicated
 # by key blob. One full public-key line per row ("<keytype> <blob> <comment>"),
-# exactly as ssh-add -L prints it. Only ed25519, ed25519-sk, ecdsa, and
-# ecdsa-sk are emitted — the same hardened policy as has_modern_ssh_key. Output
+# exactly as ssh-add -L prints it. Only the types is_signing_key_type accepts
+# are emitted (ed25519, ECDSA, their -sk forms, hybrid post-quantum). Output
 # is data, so it goes to stdout; this is the picker source for the wizard. The
 # probe is read-only (ssh-add -L never writes to the socket).
 list_modern_agent_keys() {
@@ -1663,10 +3056,7 @@ list_modern_agent_keys() {
         [[ -n "$sock" ]] || continue
         while IFS= read -r key; do
             [[ -n "$key" ]] || continue
-            case "$key" in
-                ssh-ed25519\ *|sk-ssh-ed25519*|ecdsa-sha2-*\ *|sk-ecdsa-sha2*) ;;
-                *) continue ;;
-            esac
+            is_signing_key_type "${key%% *}" || continue
             # Dedup by the base64 blob (field 2): the same key can surface
             # through several agents/sockets at once.
             blob="$(printf '%s' "$key" | awk '{print $2}')"
@@ -1725,6 +3115,15 @@ EOF
     set_tier security
 }
 
+# True for every key type a quantum computer could forge: all of them except
+# the hybrid post-quantum type. Unknown types are not judged.
+is_classical_key_type() {
+    case "$1" in
+        ssh-ed25519|ssh-rsa|ssh-dss|ecdsa-sha2-*|sk-ssh-ed25519*|sk-ecdsa-sha2*) return 0 ;;
+    esac
+    return 1
+}
+
 # Apply the weak-algorithm hygiene checks to a single public key.
 # Arguments: key_type, label, bit_source_file (path to a .pub file used only to
 # count RSA bits; may be empty for keys with no file, in which case the bit
@@ -1735,15 +3134,21 @@ report_ssh_key_hygiene() {
     local bit_source="$3"
     local bits
 
+    # ed25519 and security-key types stay OK: they are sound against today's
+    # attackers, and a hardware-backed key has no post-quantum equivalent yet.
+    # They are labelled classical so the inventory shows what is left to move.
     case "$key_type" in
+        "$PQ_SIGNATURE_KEY_TYPE")
+            print_ok "SSH key $label (${PQ_SIGNATURE_KEYGEN_TYPE}, post-quantum hybrid)"
+            ;;
         ssh-ed25519)
-            print_ok "SSH key $label (ed25519)"
+            print_ok "SSH key $label (ed25519 — classical, not post-quantum)"
             ;;
         sk-ssh-ed25519@openssh.com|sk-ssh-ed25519*)
-            print_ok "SSH key $label (ed25519-sk, hardware-backed)"
+            print_ok "SSH key $label (ed25519-sk, hardware-backed — classical, not post-quantum)"
             ;;
         sk-ecdsa-sha2-nistp256@openssh.com|sk-ecdsa-sha2*)
-            print_ok "SSH key $label (ecdsa-sk, hardware-backed)"
+            print_ok "SSH key $label (ecdsa-sk, hardware-backed — classical, not post-quantum)"
             ;;
         ssh-rsa)
             bits=""
@@ -1751,16 +3156,16 @@ report_ssh_key_hygiene() {
                 bits="$(ssh-keygen -l -f "$bit_source" 2>/dev/null | awk '{print $1}' || true)"
             fi
             if [[ -n "$bits" ]] && [[ "$bits" -lt 2048 ]] 2>/dev/null; then
-                print_warn "SSH key $label (RSA ${bits}-bit — weak, migrate to ed25519 immediately)"
+                print_warn "SSH key $label (RSA ${bits}-bit — weak, replace it now: $(ssh_key_migration_advice))"
             else
-                print_warn "SSH key $label (RSA ${bits:-?}-bit — consider migrating to ed25519)"
+                print_warn "SSH key $label (RSA ${bits:-?}-bit — classical; $(ssh_key_migration_advice))"
             fi
             ;;
         ssh-dss)
-            print_warn "SSH key $label (DSA — deprecated, migrate to ed25519)"
+            print_warn "SSH key $label (DSA — deprecated; $(ssh_key_migration_advice))"
             ;;
         ecdsa-sha2-*)
-            print_warn "SSH key $label (ECDSA — consider migrating to ed25519)"
+            print_warn "SSH key $label (ECDSA — classical; $(ssh_key_migration_advice))"
             ;;
         *)
             print_info "SSH key $label (unknown type: $key_type)"
@@ -1770,6 +3175,9 @@ report_ssh_key_hygiene() {
 
 audit_ssh_key_hygiene() {
     print_header "SSH Key Hygiene"
+    # Key algorithms are advice: no setting can change a key, so -y cannot fix
+    # these and they must never fail the --audit gate.
+    set_tier hygiene
 
     local pub_files=()
     local seen_files=""
@@ -1806,6 +3214,7 @@ EOF
     # same public key are deduplicated rather than listed twice.
     local seen_blobs=""
     local reported=false
+    local classical_seen=false
 
     local key_type label blob
     if (( ${#pub_files[@]} > 0 )); then
@@ -1815,6 +3224,9 @@ EOF
             label="$(basename "$f")"
             report_ssh_key_hygiene "$key_type" "$label" "$f"
             reported=true
+            if is_classical_key_type "$key_type"; then
+                classical_seen=true
+            fi
             if [[ -n "$blob" ]]; then
                 seen_blobs="${seen_blobs}|${blob}|"
             fi
@@ -1837,10 +3249,14 @@ EOF
             fi
             # Count RSA bits via a throwaway public-key file (read-only).
             tmppub="$(mktemp -t dev-harden-agentkey.XXXXXX)"
+            register_temp_path "$tmppub"
             printf '%s\n' "$keyline" > "$tmppub"
             report_ssh_key_hygiene "$key_type" "(agent: ${agent_type})" "$tmppub"
             rm -f "$tmppub"
             reported=true
+            if is_classical_key_type "$key_type"; then
+                classical_seen=true
+            fi
             if [[ -n "$blob" ]]; then
                 seen_blobs="${seen_blobs}|${blob}|"
             fi
@@ -1854,6 +3270,10 @@ EOF
     if [[ "$reported" == false ]]; then
         print_info "No SSH public keys found"
     fi
+    if [[ "$classical_seen" == true ]]; then
+        print_info "Classical keys are not post-quantum. A signature cannot be forged retroactively, unlike recorded traffic that can be decrypted later, so plan this move rather than rush it: a hybrid ${PQ_SIGNATURE_KEYGEN_TYPE} key needs OpenSSH 10.6+ on both ends and a forge that accepts it"
+    fi
+    set_tier security
 }
 
 # True if the file's first line is an OpenSSH or PEM private-key header. This
@@ -1874,6 +3294,15 @@ is_private_key_file() {
         *)
             return 1 ;;
     esac
+}
+
+# Print the key type of a private key file whose public half can be derived
+# without a passphrase (e.g. ssh-ed25519, sk-ssh-ed25519@openssh.com). Prints
+# nothing for an encrypted key. Read-only, batch mode (no /dev/tty prompt).
+private_key_type() {
+    local key="$1" pub
+    pub="$(ssh-keygen -y -P "" -f "$key" </dev/null 2>/dev/null || true)"
+    printf '%s' "${pub%% *}"
 }
 
 # True if a private key file is UNENCRYPTED. We probe with the empty
@@ -1923,6 +3352,22 @@ EOF
         found=true
         label="$(basename "$f")"
 
+        # ssh refuses to USE a key others can read, but the file stays exposed
+        # to them (and an encrypted key to offline passphrase guessing). The
+        # check reports at hygiene tier, so restore this section's tier after.
+        secret_perm_check "$f"
+        set_tier security
+
+        # FIDO security-key handles (sk-*) derive with an empty passphrase
+        # too, but the file is only a handle: the private key never leaves
+        # the hardware token, and a handle cannot be imported into a vault.
+        case "$(private_key_type "$f")" in
+            sk-*)
+                print_ok "Security-key handle ${label} (private key stays on the FIDO token)"
+                continue
+                ;;
+        esac
+
         if private_key_is_unencrypted "$f"; then
             print_warn "Unencrypted private key on disk: ${f} — import into a vault/agent (1Password, Bitwarden) or add a passphrase, then remove the plaintext key"
             continue
@@ -1954,7 +3399,7 @@ audit_inline_signing_key() {
     local label="$2"
 
     if ! is_public_key_material "$key_material"; then
-        print_warn "user.signingkey = ($label) but the value is not valid SSH public-key material"
+        print_warn "user.signingkey = $label but the value is not valid SSH public-key material"
         return
     fi
 
@@ -1963,10 +3408,41 @@ audit_inline_signing_key() {
 
     if [[ -n "$blob" ]] && [[ -f "$ALLOWED_SIGNERS_FILE" ]] && \
        grep -qF "$blob" "$ALLOWED_SIGNERS_FILE" 2>/dev/null; then
-        print_ok "user.signingkey = ($label) — present in allowed_signers"
+        print_ok "user.signingkey = $label — present in allowed_signers"
     else
-        print_warn "user.signingkey = ($label) but its key is not in allowed_signers (verification will show 'No principal matched')"
+        print_warn "user.signingkey = $label but its key is not in allowed_signers (verification will show 'No principal matched')"
     fi
+}
+
+# Audit a configured user.signingkey of any form: agent literal, inline key,
+# or a key file. Every form ends in the same allowed_signers check — a key
+# that signs but cannot be verified is a broken control.
+audit_configured_signing_key() {
+    local signing_key="$1" expanded material
+    case "$signing_key" in
+        key::*)
+            # Agent-backed literal key (Git 2.34+): no file on disk.
+            audit_inline_signing_key "${signing_key#key::}" "(agent key)"
+            return 0
+            ;;
+        ssh-*|ecdsa-*|sk-*)
+            audit_inline_signing_key "$signing_key" "(inline key)"
+            return 0
+            ;;
+    esac
+
+    expanded="${signing_key/#\~/$HOME}"
+    if [[ ! -f "$expanded" ]]; then
+        print_warn "user.signingkey = $signing_key (file not found)"
+        return 0
+    fi
+    material="$(signing_key_file_material "$expanded")"
+    if [[ -z "$material" ]]; then
+        # A private-key path without a .pub beside it: nothing to compare.
+        print_ok "user.signingkey = $signing_key"
+        return 0
+    fi
+    audit_inline_signing_key "$material" "$signing_key"
 }
 
 audit_signing() {
@@ -1982,39 +3458,195 @@ audit_signing() {
     # shellcheck disable=SC2088 # Intentional: git config stores literal ~
     audit_git_setting "gpg.ssh.allowedSignersFile" "~/.config/git/allowed_signers"
 
-    # Check signing key
+    # Check signing key. Without one, signing is a recommendation rather than
+    # a broken control: -y never invents a key, so its absence is hygiene and
+    # must not fail the --audit gate. A key that IS configured but cannot
+    # verify, or is not enforced, stays security tier.
     local signing_key
-    signing_key="$(git config --global --get user.signingkey 2>/dev/null || true)"
+    signing_key="$(git_cfg_get user.signingkey)"
     if [[ -z "$signing_key" ]]; then
-        print_miss "user.signingkey (no signing key configured)"
+        set_tier hygiene
+        print_miss "user.signingkey (no signing key configured — run dev-harden.sh interactively to set one up)"
     else
-        # Verify the key file exists
-        local expanded_key
-        expanded_key="${signing_key/#\~/$HOME}"
-        if [[ -f "$expanded_key" ]]; then
-            print_ok "user.signingkey = $signing_key"
-        else
-            case "$signing_key" in
-                key::*)
-                    # Agent-backed literal key (Git 2.34+). No file on disk; the
-                    # private half lives in an agent. Verify allowed_signers
-                    # carries the same public-key blob, otherwise verification
-                    # will show "No principal matched".
-                    audit_inline_signing_key "${signing_key#key::}" "agent key"
-                    ;;
-                ssh-*|ecdsa-*|sk-*)
-                    audit_inline_signing_key "$signing_key" "inline key"
-                    ;;
-                *)
-                    print_warn "user.signingkey = $signing_key (file not found)"
-                    ;;
-            esac
-        fi
+        audit_configured_signing_key "$signing_key"
+        audit_fido_signing_program "${signing_key/#\~/$HOME}"
+        audit_pq_signing_program "$signing_key"
     fi
 
     audit_git_setting "commit.gpgsign" "true"
     audit_git_setting "tag.gpgsign" "true"
     audit_git_setting "tag.forceSignAnnotated" "true"
+
+    local revocation
+    revocation="$(git_cfg_get gpg.ssh.revocationFile)"
+    if [[ -n "$revocation" ]] && [[ ! -f "${revocation/#\~/$HOME}" ]]; then
+        print_warn "gpg.ssh.revocationFile = ${revocation} (file not found — git will fail to verify signatures)"
+    fi
+    set_tier security
+}
+
+# ------------------------------------------------------------------------------
+# Post-quantum key exchange
+# ------------------------------------------------------------------------------
+
+# True for a hybrid post-quantum key exchange name (ML-KEM or sntrup based).
+kex_is_pq() {
+    [[ "$1" =~ ^(mlkem|sntrup)[0-9] ]]
+}
+
+# True when ssh reads its per-user config from $HOME. ssh takes the home
+# directory from the account database and ignores $HOME, so the two differ
+# under sudo -E, in containers and in test sandboxes. Recent clients print
+# their default known_hosts path expanded, which reveals the directory they
+# use; a client that prints it unexpanded is treated as "cannot tell".
+ssh_reads_home_config() {
+    local defaults known_hosts
+    defaults="$(ssh -F /dev/null -G "$SSH_PROBE_HOST" </dev/null 2>/dev/null || true)"
+    known_hosts="$(ssh_config_option "$defaults" userknownhostsfile)"
+    [[ "${known_hosts%% *}" == "${HOME}/.ssh/known_hosts" ]]
+}
+
+# Print the effective client configuration ("ssh -G") for a host that only
+# global blocks match. When ssh reads its config from $HOME, this is exactly
+# what ssh uses: user config, Include-d files and the system-wide config.
+# Otherwise ssh would read someone else's file, so the config this script
+# manages is named explicitly (which leaves the system-wide one out).
+ssh_effective_config() {
+    command -v ssh >/dev/null 2>&1 || return 0
+    if ssh_reads_home_config; then
+        ssh -G "$SSH_PROBE_HOST" </dev/null 2>/dev/null || true
+    elif [[ -f "$SSH_CONFIG" ]]; then
+        ssh -F "$SSH_CONFIG" -G "$SSH_PROBE_HOST" </dev/null 2>/dev/null || true
+    else
+        ssh -F /dev/null -G "$SSH_PROBE_HOST" </dev/null 2>/dev/null || true
+    fi
+}
+
+# Print the value of <option> (lower case, as "ssh -G" prints it) from the
+# "ssh -G" output <config>. Empty when absent.
+ssh_config_option() {
+    local config="$1" option="$2" key value
+    while IFS=' ' read -r key value; do
+        if [[ "$key" == "$option" ]]; then
+            printf '%s' "$value"
+            return 0
+        fi
+    done <<EOF
+$config
+EOF
+    return 0
+}
+
+# Classify a comma-separated KexAlgorithms list: pq-only, pq-first (hybrid
+# preferred, classical fallback present), classical-first or no-pq.
+kex_list_state() {
+    local list="$1"
+    [[ -n "$list" ]] || return 0
+    local names=() name has_pq=false has_classical=false
+    IFS=',' read -r -a names <<<"$list"
+    for name in "${names[@]}"; do
+        if kex_is_pq "$name"; then
+            has_pq=true
+        else
+            has_classical=true
+        fi
+    done
+    if [[ "$has_pq" == false ]]; then
+        printf 'no-pq'
+    elif [[ "$has_classical" == false ]]; then
+        printf 'pq-only'
+    elif kex_is_pq "${names[0]}"; then
+        printf 'pq-first'
+    else
+        printf 'classical-first'
+    fi
+}
+
+# Print the hybrid key exchanges this ssh client supports, one per line, in
+# PQ_KEX_PREFERENCE order. Empty for a client without any (before 8.5).
+ssh_client_pq_kex() {
+    local supported name
+    supported="$(ssh -Q kex 2>/dev/null || true)"
+    for name in "${PQ_KEX_PREFERENCE[@]}"; do
+        case $'\n'"${supported}"$'\n' in
+            *$'\n'"${name}"$'\n'*) printf '%s\n' "$name" ;;
+        esac
+    done
+}
+
+# Print the Host/Match patterns of every host-specific block in the ssh
+# config whose KexAlgorithms names no hybrid exchange. Lists starting with "+"
+# or "-" only adjust the default set and are skipped.
+list_classical_kex_hosts() {
+    [[ -f "$SSH_CONFIG" ]] || return 0
+    awk "${SSH_SCOPE_AWK}"'
+        { line = ltrim($0); lower = tolower(line) }
+        opens_block(lower) {
+            in_global = block_is_global(lower)
+            header = line
+            if (lower ~ /^host[ \t=]/) sub(/^[^ \t=]+[ \t=]+/, "", header)
+            sub(/[ \t]+#.*$/, "", header)
+            next
+        }
+        in_global { next }
+        is_directive(lower, "kexalgorithms") {
+            val = substr(lower, length("kexalgorithms") + 1)
+            sub(/^[ \t=]+/, "", val)
+            if (val ~ /^[+-]/) next
+            if (val ~ /(mlkem|sntrup)[0-9]/) next
+            print header
+        }
+    ' "$SSH_CONFIG" 2>/dev/null || true
+}
+
+# Key exchange is where post-quantum matters today: a recorded session can be
+# decrypted once the classical exchange is broken. A setting can fix a client
+# that supports a hybrid exchange but does not put it first (security tier,
+# and -y applies it). Nothing but an upgrade fixes a client without one, so
+# that is hygiene and does not fail the --audit gate.
+audit_ssh_kex() {
+    local config effective supported state first hosts
+    config="$(ssh_effective_config)"
+    effective="$(ssh_config_option "$config" kexalgorithms)"
+    if [[ -z "$effective" ]]; then
+        print_info "SSH: could not read the effective KexAlgorithms (ssh -G gave nothing) — post-quantum key exchange not checked"
+        return 0
+    fi
+    supported="$(ssh_client_pq_kex)"
+    first="${effective%%,*}"
+    state="$(kex_list_state "$effective")"
+
+    case "$state" in
+        pq-only)
+            print_ok "SSH: post-quantum key exchange enforced (${first}; no classical fallback)"
+            ;;
+        pq-first)
+            print_ok "SSH: post-quantum key exchange preferred (${first}); classical fallback stays allowed for servers without it"
+            ;;
+        classical-first)
+            set_tier security
+            print_warn "SSH: KexAlgorithms prefers classical ${first} over a post-quantum key exchange — a recorded session can be decrypted later (expected: a hybrid exchange first)"
+            ;;
+        no-pq)
+            if [[ -z "$supported" ]]; then
+                set_tier hygiene
+                print_warn "SSH: OpenSSH ${OPENSSH_VERSION:-(version unknown)} has no post-quantum key exchange — every session can be recorded now and decrypted later; upgrade to OpenSSH 9.0 or newer"
+            else
+                set_tier security
+                print_warn "SSH: no post-quantum key exchange is offered (KexAlgorithms starts with ${first}) — a recorded session can be decrypted later (expected: ${supported%%$'\n'*} first)"
+            fi
+            ;;
+    esac
+
+    set_tier hygiene
+    if [[ "$(ssh_config_option "$config" warnweakcrypto)" == "no" ]]; then
+        print_warn "SSH: WarnWeakCrypto is switched off for every host — ssh no longer warns when a session falls back to classical key exchange; scope it to the hosts that need it (Match host …)"
+    fi
+    hosts="$(list_classical_kex_hosts)"
+    if [[ -n "$hosts" ]]; then
+        print_info "SSH: classical key exchange is pinned for: ${hosts//$'\n'/, } — sessions to these hosts are not post-quantum"
+    fi
+    set_tier security
 }
 
 audit_ssh_directive() {
@@ -2040,12 +3672,41 @@ audit_ssh_directive() {
     fi
 }
 
+# IdentitiesOnly yes is security tier, except when applying it would lock out
+# agent-held keys: -y deliberately skips it then, so the audit reports the
+# same condition as hygiene with the interactive fix instead of failing.
+audit_identities_only() {
+    if [[ "$(get_ssh_directive_value "IdentitiesOnly")" != "yes" ]] && identities_only_would_lock_out; then
+        set_tier hygiene
+        print_warn "SSH: IdentitiesOnly not set — enabling it now would stop your agent-held keys being offered; run dev-harden.sh interactively to write public-key stubs first"
+        set_tier security
+        return 0
+    fi
+    audit_ssh_directive "IdentitiesOnly" "yes"
+}
+
+# AddKeysToAgent: any bounded value is fine; "yes" keeps file keys in the
+# agent until it exits.
+audit_add_keys_to_agent() {
+    local current recommended
+    current="$(get_ssh_directive_value "AddKeysToAgent")"
+    recommended="$(recommended_add_keys_to_agent)"
+    if [[ -z "$current" ]]; then
+        audit_ssh_directive "AddKeysToAgent" "$recommended"
+    elif add_keys_value_is_bounded "$current" || [[ "$current" == "$recommended" ]]; then
+        print_ok "SSH: AddKeysToAgent = $current"
+    else
+        print_warn "SSH: AddKeysToAgent = $current holds file keys until the agent exits (expected: $recommended, confirm, or another lifetime)"
+    fi
+}
+
 audit_ssh_config() {
     print_header "SSH Configuration"
 
     if [[ ! -f "$SSH_CONFIG" ]]; then
         set_tier security
         print_miss "$SSH_CONFIG does not exist"
+        audit_ssh_kex
         return
     fi
 
@@ -2058,13 +3719,21 @@ audit_ssh_config() {
     set_tier hygiene
     audit_ssh_directive "HashKnownHosts" "yes"
     set_tier security
-    audit_ssh_directive "IdentitiesOnly" "yes"
+    audit_identities_only
     set_tier hygiene
-    audit_ssh_directive "AddKeysToAgent" "yes"
-    set_tier security
-    if [[ -n "$PUBKEY_ALGOS_DIRECTIVE" ]]; then
-        audit_ssh_directive "$PUBKEY_ALGOS_DIRECTIVE" "$PUBKEY_ALGO_LIST"
-    fi
+    audit_add_keys_to_agent
+    audit_ssh_kex
+
+    # Earlier releases pinned PubkeyAcceptedAlgorithms. It only picks the
+    # signature algorithms the client uses for its OWN keys — a server cannot
+    # downgrade a client holding only ed25519 keys — so it protected nothing
+    # and could lock out RSA users. dev-harden no longer manages it.
+    local algo_directive
+    for algo_directive in PubkeyAcceptedAlgorithms PubkeyAcceptedKeyTypes; do
+        if [[ -n "$(get_ssh_directive_value "$algo_directive")" ]]; then
+            print_info "SSH: ${algo_directive} is set globally — dev-harden no longer manages it (no downgrade protection for client keys); keep or remove it as you prefer"
+        fi
+    done
 
     # ForwardAgent: safe default is unset or "no" globally. "yes" in global
     # scope lets any root user on every host you connect to use your keys for
@@ -2126,9 +3795,6 @@ print_audit_report() {
 # ------------------------------------------------------------------------------
 
 backup_git_config() {
-    local config_file="${HOME}/.gitconfig"
-    local xdg_config="${HOME}/.config/git/config"
-
     mkdir -p "$BACKUP_DIR"
 
     local timestamp
@@ -2140,25 +3806,39 @@ backup_git_config() {
     touch "$backup_file"
     chmod 600 "$backup_file"
 
+    # Every global file git reads, wherever XDG_CONFIG_HOME or
+    # GIT_CONFIG_GLOBAL put it.
+    local f
     {
-        echo "# dev-harden.sh backup — $timestamp"
-        echo "# Global git config snapshot"
-        echo ""
-        if [[ -f "$config_file" ]]; then
-            echo "## ~/.gitconfig"
-            cat "$config_file"
-            echo ""
-        fi
-        if [[ -f "$xdg_config" ]]; then
-            echo "## ~/.config/git/config"
-            cat "$xdg_config"
-            echo ""
-        fi
-        echo "## git config --global --list"
-        git config --global --list 2>/dev/null || echo "(no global config)"
+        printf '# dev-harden.sh backup — %s\n' "$timestamp"
+        printf '# Global git config snapshot\n\n'
+        while IFS= read -r f; do
+            [[ -n "$f" ]] || continue
+            printf '## %s\n' "$f"
+            cat "$f"
+            printf '\n'
+        done < <(existing_global_gitconfig_files)
+        printf '## git config --global --list\n'
+        git config --global --list 2>/dev/null || printf '(no global config)\n'
     } > "$backup_file"
 
     print_info "Config backed up to $backup_file"
+}
+
+# Set a single-valued key in the global config. --replace-all collapses a key
+# that appears more than once; a plain set aborts on those with exit 5.
+git_cfg_set_global() {
+    git config --global --replace-all "$1" "$2"
+}
+
+# Remove every value of <key> from each global config file that has one.
+# `git config --global --unset` exits 5 when the key is absent or repeated.
+git_cfg_unset_global() {
+    local key="$1" f
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        git config --file "$f" --unset-all "$key" 2>/dev/null || true
+    done < <(existing_global_gitconfig_files)
 }
 
 # Check if a git config setting needs changing. Returns 0 if it does.
@@ -2166,8 +3846,11 @@ setting_needs_change() {
     local key="$1"
     local value="$2"
     local current
-    current="$(git config --global --get "$key" 2>/dev/null || true)"
-    [[ "$current" != "$value" ]]
+    current="$(git_cfg_get "$key")"
+    if [[ "$value" == "true" || "$value" == "false" ]]; then
+        current="$(normalize_cfg_value "$current")"
+    fi
+    ! cfg_value_matches "$current" "$value"
 }
 
 # Apply a group of git config settings with a single prompt.
@@ -2211,10 +3894,234 @@ apply_setting_group() {
 
     if prompt_yn "Apply these ${count} settings?"; then
         for ((i = 0; i < count; i++)); do
-            git config --global "${pending_keys[$i]}" "${pending_vals[$i]}"
+            git_cfg_set_global "${pending_keys[$i]}" "${pending_vals[$i]}"
         done
         print_info "Applied ${count} settings"
     fi
+}
+
+# core.symlinks=false: offered only while git lacks the CVE-2024-32002 fix,
+# interactively, default No. On a patched git it only breaks checkouts that
+# rely on symlinks (Nix, devenv, many monorepos), so it is never offered there.
+apply_symlinks_mitigation() {
+    [[ "$AUTO_YES" = false ]] || return 0
+    git_has_security_fix "2024-05" && return 0
+    [[ "$(normalize_cfg_value "$(git_cfg_get core.symlinks)")" != "false" ]] || return 0
+
+    printf '\n  git %s predates the CVE-2024-32002 fix (clone-time code execution via\n' "$GIT_VERSION" >&2
+    printf '  symlinked submodules). Upgrading git is the real fix; core.symlinks=false\n' >&2
+    printf '  is a stopgap that breaks repositories which rely on symlinks.\n\n' >&2
+    if prompt_yn "Disable symlinks until git is upgraded?" "n"; then
+        git_cfg_set_global core.symlinks false
+        print_info "Set core.symlinks = false (remove it after upgrading git)"
+    fi
+}
+
+# Value pattern (git config --unset-all <key> <value-regex>) matching the
+# plaintext credential helpers credential_helper_kind classifies as such.
+readonly PLAINTEXT_HELPER_VALUE_RE='^(store( .*)?|.*git-credential-store.*)$'
+
+# Existing global config files, in read order (see global_gitconfig_files).
+existing_global_gitconfig_files() {
+    local f
+    while IFS= read -r f; do
+        [[ -f "$f" ]] && printf '%s\n' "$f"
+    done < <(global_gitconfig_files)
+    return 0
+}
+
+# Remove safe.directory = * from every global file. A wildcard in the system
+# file needs root, so it is reported with the command instead of edited. The
+# effective list is re-read afterwards, so success is only claimed when it
+# holds (a wildcard in an include.path file survives and is reported).
+apply_safe_directory_fix() {
+    has_effective_safe_directory_star || return 0
+    prompt_yn "Remove dangerous safe.directory = * (disables ownership checks, CVE-2022-24765)?" || return 0
+
+    local f
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        git config --file "$f" --unset-all safe.directory '^\*$' 2>/dev/null || true
+    done < <(existing_global_gitconfig_files)
+
+    local remaining
+    remaining="$(effective_safe_directory_star_scopes)"
+    if [[ -z "$remaining" ]]; then
+        print_info "Removed safe.directory = *"
+    elif [[ "$remaining" == *system* ]]; then
+        print_warn "safe.directory = * is set in the system gitconfig — remove it as root:"
+        printf '    sudo git config --system --unset-all safe.directory '\''^\\*$'\''\n' >&2
+    else
+        print_warn "safe.directory = * is still effective (set in an included config file) — remove it there"
+    fi
+}
+
+# Scopes ("system"/"global", one per line) that supply an effective
+# safe.directory = * entry.
+effective_safe_directory_star_scopes() {
+    local line
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        [[ "${line#*$'\t'}" == "*" ]] && printf '%s\n' "${line%%$'\t'*}"
+    done <<EOF
+$(git_cfg_effective_list safe.directory)
+EOF
+    return 0
+}
+
+has_effective_safe_directory_star() {
+    [[ -n "$(effective_safe_directory_star_scopes)" ]]
+}
+
+# Print "scope<TAB>key" for every plaintext credential helper git would run:
+# the main credential.helper list (after reset rules) and URL-scoped entries.
+effective_plaintext_helpers() {
+    local line scope key_value
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        [[ "$(credential_helper_kind "${line#*$'\t'}")" == "plaintext" ]] || continue
+        printf '%s\tcredential.helper\n' "${line%%$'\t'*}"
+    done <<EOF
+$(git_cfg_effective_list credential.helper)
+EOF
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        scope="${line%%$'\t'*}"
+        key_value="${line#*$'\t'}"
+        [[ "$(credential_helper_kind "${key_value#* }")" == "plaintext" ]] || continue
+        printf '%s\t%s\n' "$scope" "${key_value%% *}"
+    done <<EOF
+$(git_cfg_effective_url_helpers)
+EOF
+    return 0
+}
+
+# True when a keychain, in-memory, forge-CLI or detected helper is effective.
+has_effective_safe_helper() {
+    local line helper
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        helper="${line#*$'\t'}"
+        case "$(credential_helper_kind "$helper")" in
+            keychain|memory|cli) return 0 ;;
+        esac
+        [[ "$helper" == "$DETECTED_CRED_HELPER" ]] && return 0
+    done <<EOF
+$(git_cfg_effective_list credential.helper)
+EOF
+    return 1
+}
+
+# Put an empty credential.helper entry at the top of the first global file's
+# helper list: git's reset rule then discards helpers inherited from the
+# system file, while the user's own global helpers keep their order.
+prepend_credential_helper_reset() {
+    local first values=() value
+    first="$(existing_global_gitconfig_files | head -1)"
+    if [[ -z "$first" ]]; then
+        git config --global --add credential.helper ""
+        return 0
+    fi
+    while IFS= read -r value; do
+        values+=("$value")
+    done < <(git config --file "$first" --get-all credential.helper 2>/dev/null || true)
+    git config --file "$first" --unset-all credential.helper 2>/dev/null || true
+    git config --file "$first" --add credential.helper ""
+    for value in ${values[@]+"${values[@]}"}; do
+        git config --file "$first" --add credential.helper "$value"
+    done
+}
+
+# Replace plaintext credential helpers. git runs every helper from every
+# scope (plus URL-scoped ones), so a `store` anywhere keeps writing plaintext.
+# Plaintext values are removed from every global file (other helpers, and
+# any empty reset entries the user wrote, keep their order); a system-scope
+# store is neutralised with a reset entry; a keychain helper is added when
+# none is effective. The result is re-checked rather than assumed.
+apply_credential_helper() {
+    local plaintext
+    plaintext="$(effective_plaintext_helpers)"
+
+    if [[ -z "$plaintext" ]]; then
+        has_effective_safe_helper && return 0
+        if prompt_yn "Set credential.helper = $DETECTED_CRED_HELPER?"; then
+            git config --global --add credential.helper "$DETECTED_CRED_HELPER"
+            print_info "Set credential.helper = $DETECTED_CRED_HELPER"
+        fi
+        return 0
+    fi
+
+    prompt_yn "Replace INSECURE plaintext credential.helper=store with $DETECTED_CRED_HELPER?" || return 0
+
+    local f key
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        git config --file "$f" --unset-all credential.helper "$PLAINTEXT_HELPER_VALUE_RE" 2>/dev/null || true
+        while IFS= read -r key; do
+            [[ -n "$key" ]] || continue
+            git config --file "$f" --unset-all "$key" "$PLAINTEXT_HELPER_VALUE_RE" 2>/dev/null || true
+        done < <(git config --file "$f" --name-only --get-regexp '^credential\..+\.helper$' 2>/dev/null || true)
+    done < <(existing_global_gitconfig_files)
+
+    if effective_plaintext_helpers | grep -q "^system"$'\t'"credential.helper$"; then
+        prepend_credential_helper_reset
+    fi
+    has_effective_safe_helper || git config --global --add credential.helper "$DETECTED_CRED_HELPER"
+
+    local remaining line
+    remaining="$(effective_plaintext_helpers)"
+    if [[ -z "$remaining" ]]; then
+        print_info "Plaintext credential helper removed; credential.helper = $DETECTED_CRED_HELPER"
+        return 0
+    fi
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        print_warn "$(redact_url_userinfo "${line#*$'\t'}") = store is still effective ($(printf '%s' "${line%%$'\t'*}") scope: the system file or an included file) — remove it there"
+    done <<EOF
+$remaining
+EOF
+}
+
+# user.useConfigOnly=true blocks commits without an explicit identity, so it
+# is only set once user.name and user.email exist (in any global file or the
+# system scope). Interactive runs can supply the missing half; -y never asks.
+apply_use_config_only() {
+    local has_name has_email
+    has_name="$(git_cfg_get user.name)"
+    has_email="$(git_cfg_get user.email)"
+
+    if [[ -n "$has_name" && -n "$has_email" ]]; then
+        if prompt_yn "Set user.useConfigOnly = true? (block commits without explicit identity)"; then
+            git_cfg_set_global user.useConfigOnly true
+            print_info "Set user.useConfigOnly = true"
+        fi
+        return 0
+    fi
+
+    print_header "Identity Guard"
+    printf '  %buseConfigOnly=true blocks commits without user.name and user.email.%b\n' "$YELLOW" "$RESET" >&2
+    printf '  You are missing: %s\n\n' \
+        "$( [[ -z "$has_name" ]] && printf 'user.name '; [[ -z "$has_email" ]] && printf 'user.email' )" >&2
+    if [[ -z "$has_name" ]]; then
+        has_name="$(prompt_line '  Enter your name (or press Enter to skip): ')"
+        if [[ -n "$has_name" ]]; then
+            git_cfg_set_global user.name "$has_name"
+            print_info "Set user.name = $has_name"
+        fi
+    fi
+    if [[ -z "$has_email" ]]; then
+        has_email="$(prompt_line '  Enter your email (or press Enter to skip): ')"
+        if [[ -n "$has_email" ]]; then
+            git_cfg_set_global user.email "$has_email"
+            print_info "Set user.email = $has_email"
+        fi
+    fi
+    if [[ -z "$has_name" || -z "$has_email" ]]; then
+        print_warn "Skipping user.useConfigOnly — set user.name and user.email first to avoid being locked out"
+        return 0
+    fi
+    git_cfg_set_global user.useConfigOnly true
+    print_info "Set user.useConfigOnly = true"
 }
 
 apply_git_config() {
@@ -2247,7 +4154,6 @@ apply_git_config() {
         "Prevent path traversal, malicious hooks, and unsafe repo configurations." \
         "core.protectNTFS"      "true"              "Block NTFS 8.3 short-name attacks" \
         "core.protectHFS"       "true"              "Block HFS+ Unicode normalization attacks" \
-        "core.fsmonitor"        "false"             "Disable filesystem monitor (attack surface)" \
         "safe.bareRepository"   "explicit"          "Require --git-dir for bare repos" \
         "submodule.recurse"     "false"             "Don't auto-recurse into submodules"
 
@@ -2261,152 +4167,142 @@ apply_git_config() {
         printf '  repository'\''s own hooks (offered in the next step).\n\n' >&2
         printf '    core.hooksPath = %s\n\n' "$hooks_path_val" >&2
         if prompt_yn "Set core.hooksPath? (overrides per-repo hooks)"; then
-            git config --global core.hooksPath "$hooks_path_val"
+            git_cfg_set_global core.hooksPath "$hooks_path_val"
             print_info "Set core.hooksPath = $hooks_path_val"
         fi
     fi
 
-    # core.symlinks: interactive-only (may break symlink-dependent workflows)
-    if [[ "$AUTO_YES" = false ]]; then
-        local current_symlinks
-        current_symlinks="$(git config --global --get core.symlinks 2>/dev/null || true)"
-        if [[ "$current_symlinks" != "false" ]]; then
-            if prompt_yn "Disable symlinks (CVE-2024-32002)? May break Node.js monorepos, etc."; then
-                git config --global core.symlinks false
-                print_info "Set core.symlinks = false"
-            fi
-        fi
-    fi
-
-    # Remove dangerous safe.directory = * wildcard if present
-    local safe_dirs
-    safe_dirs="$(git config --global --get-all safe.directory 2>/dev/null || true)"
-    if printf '%s\n' "$safe_dirs" | grep -qx '\*'; then
-        if prompt_yn "Remove dangerous safe.directory = * (disables ownership checks, CVE-2022-24765)?"; then
-            git config --global --unset 'safe.directory' '\*' 2>/dev/null || \
-                git config --global --unset-all 'safe.directory' '\*' 2>/dev/null || true
-            print_info "Removed safe.directory = *"
-        fi
-    fi
+    apply_symlinks_mitigation
+    apply_safe_directory_fix
 
     mkdir -p "$HOOKS_DIR"
 
     # --- Group 4: Pull/Merge & Transport ---
-    # url.https.insteadOf needs special handling — check first
-    local instead_of
-    instead_of="$(git config --global --get 'url.https://.insteadOf' 2>/dev/null || true)"
-
-    apply_setting_group "Pull/Merge & Transport Security" \
-        "Refuse non-fast-forward merges and force HTTPS." \
+    apply_setting_group "Pull & Transport Security" \
+        "Refuse non-fast-forward pulls and force HTTPS." \
         "pull.ff"               "only"       "Reject non-fast-forward pulls" \
-        "merge.ff"              "only"       "Reject non-fast-forward merges" \
         "http.sslVerify"        "true"       "Enforce TLS certificate validation"
 
-    # url rewrite is separate (not a simple key=value)
-    if [[ "$instead_of" != "http://" ]]; then
+    # The url rewrite is multi-valued (several prefixes may map to https://),
+    # so the http:// one is ADDED next to whatever is already there.
+    if ! https_rewrites_http; then
         if prompt_yn "Rewrite http:// URLs to https:// automatically?"; then
-            git config --global 'url.https://.insteadOf' 'http://'
+            git config --global --add 'url.https://.insteadOf' 'http://'
             print_info "Set url.\"https://\".insteadOf = http://"
         fi
     fi
 
-    # pull.rebase conflicts with pull.ff=only — offer to unset
+    # pull.rebase conflicts with pull.ff=only — offer to unset. Only the
+    # global files are editable here; a system-scope value is left to root.
     local pull_rebase
-    pull_rebase="$(git config --global --get pull.rebase 2>/dev/null || true)"
+    pull_rebase="$(git_cfg_global_get pull.rebase)"
     if [[ -n "$pull_rebase" ]]; then
         printf '\n  %bpull.rebase = %s conflicts with pull.ff = only%b\n' "$YELLOW" "$pull_rebase" "$RESET" >&2
         printf '  With pull.ff=only, git already refuses non-fast-forward pulls.\n' >&2
         printf '  Having pull.rebase set alongside it causes confusing errors.\n\n' >&2
         if prompt_yn "Unset pull.rebase?"; then
-            git config --global --unset pull.rebase
+            git_cfg_unset_global pull.rebase
             print_info "Unset pull.rebase"
         fi
     fi
 
     # --- Group 5: Credential, Identity & Defaults ---
-    local cred_current
-    cred_current="$(git config --global --get credential.helper 2>/dev/null || true)"
-
     apply_setting_group "Defaults & Visibility" \
         "Sensible defaults for new repositories and log output." \
         "init.defaultBranch"    "main"       "Default branch name for new repos" \
         "log.showSignature"     "true"       "Show signature status in git log"
 
-    # user.useConfigOnly needs a guard — it locks out commits without identity
     if setting_needs_change "user.useConfigOnly" "true"; then
-        local has_name has_email
-        has_name="$(git config --global --get user.name 2>/dev/null || true)"
-        has_email="$(git config --global --get user.email 2>/dev/null || true)"
-        if [[ -z "$has_name" || -z "$has_email" ]]; then
-            print_header "Identity Guard"
-            printf '  %buseConfigOnly=true blocks commits without user.name and user.email.%b\n' "$YELLOW" "$RESET" >&2
-            printf '  You are missing: %s\n\n' \
-                "$( [[ -z "$has_name" ]] && printf 'user.name '; [[ -z "$has_email" ]] && printf 'user.email' )" >&2
-            if [[ -z "$has_name" ]]; then
-                printf '  Enter your name (or press Enter to skip): ' >&2
-                local input_name
-                read -r input_name </dev/tty || input_name=""
-                if [[ -n "$input_name" ]]; then
-                    git config --global user.name "$input_name"
-                    print_info "Set user.name = $input_name"
-                    has_name="$input_name"
-                fi
-            fi
-            if [[ -z "$has_email" ]]; then
-                printf '  Enter your email (or press Enter to skip): ' >&2
-                local input_email
-                read -r input_email </dev/tty || input_email=""
-                if [[ -n "$input_email" ]]; then
-                    git config --global user.email "$input_email"
-                    print_info "Set user.email = $input_email"
-                    has_email="$input_email"
-                fi
-            fi
-            if [[ -z "$has_name" || -z "$has_email" ]]; then
-                print_warn "Skipping user.useConfigOnly — set user.name and user.email first to avoid being locked out"
-            else
-                git config --global user.useConfigOnly true
-                print_info "Set user.useConfigOnly = true"
-            fi
-        else
-            if prompt_yn "Set user.useConfigOnly = true? (block commits without explicit identity)"; then
-                git config --global user.useConfigOnly true
-                print_info "Set user.useConfigOnly = true"
-            fi
-        fi
+        apply_use_config_only
     fi
 
-    # Credential helper needs special logic — accept any keychain-backed helper
-    if is_keychain_credential_helper "$cred_current" 2>/dev/null; then
-        : # Already using a keychain-backed helper — leave it alone
-    elif [[ "$cred_current" != "$DETECTED_CRED_HELPER" ]]; then
-        local cred_prompt="Set credential.helper = $DETECTED_CRED_HELPER?"
-        if [[ "$cred_current" = "store" ]]; then
-            cred_prompt="Replace INSECURE credential.helper=store with $DETECTED_CRED_HELPER?"
-        fi
-        if prompt_yn "$cred_prompt"; then
-            git config --global credential.helper "$DETECTED_CRED_HELPER"
-            print_info "Set credential.helper = $DETECTED_CRED_HELPER"
-        fi
-    fi
+    apply_credential_helper
 
     # --- Group 6: Forensic Readiness ---
     apply_setting_group "Forensic Readiness" \
-        "Extend reflog retention for post-incident investigation." \
+        "Extend reflog retention for post-incident investigation. Trade-off: a
+  secret committed and then amended or rebased away also stays recoverable
+  from the reflog for longer — rotate leaked secrets, and run
+  'git reflog expire --expire-unreachable=now --all && git gc --prune=now'
+  in that repository after removing one." \
         "gc.reflogExpire"              "180.days"  "Keep reachable reflog 180 days (default: 90)" \
         "gc.reflogExpireUnreachable"   "90.days"   "Keep unreachable reflog 90 days (default: 30)"
 }
 
-# Write the combined gitleaks + repo-local-dispatch pre-commit hook.
+# --- Global hooks (core.hooksPath) -------------------------------------------
+#
+# Every hook this script installs shares one trust-gated dispatch function.
+# A repository's own hooks run ONLY after the repository opted in through its
+# LOCAL config (HOOK_TRUST_KEY), which clone never transfers. Without the gate,
+# the stubs would re-enable exactly the planted-hook code execution that
+# redirecting core.hooksPath is meant to block.
+
+# Print the shell function every installed hook uses to locate a trusted
+# repo-local hook. Data on stdout (hook source text).
+hook_dispatch_function() {
+    cat << 'DISPATCH_FN_EOF'
+# Print the repository's own hook for <name> when it exists, is executable
+# and the repository opted in via LOCAL config (never transferred by clone):
+#     git config dev-harden.trustLocalHooks true
+# Hooks live in the COMMON git dir, shared by all linked worktrees. The path is
+# built directly: `git rev-parse --git-path hooks` would resolve back to the
+# global hooks directory and recurse.
+dispatch_target() {
+    local hook_name="$1" common_dir local_hook trusted
+    common_dir="$(git rev-parse --git-common-dir 2>/dev/null)" || return 1
+    local_hook="${common_dir}/hooks/${hook_name}"
+    [[ -x "$local_hook" ]] || return 1
+    trusted="$(git config --local --type=bool --get dev-harden.trustLocalHooks 2>/dev/null || true)"
+    if [[ "$trusted" != "true" ]]; then
+        printf 'dev-harden: skipped untrusted repo-local hook %s\n' "$local_hook" >&2
+        printf '  If you trust this repository'\''s hooks: git config dev-harden.trustLocalHooks true\n' >&2
+        return 1
+    fi
+    printf '%s\n' "$local_hook"
+}
+DISPATCH_FN_EOF
+}
+
+# True when <file> is a hook this script installed that predates the trust
+# gate (it would forward to repo-local hooks unconditionally, or not at all).
+hook_needs_trust_upgrade() {
+    local f="$1"
+    hook_is_ours "$f" || return 1
+    ! grep -qF "$HOOK_TRUST_KEY" "$f" 2>/dev/null
+}
+
+# True when <file> is one of our hooks that git would silently skip because
+# it is no longer executable. A user-managed hook parked that way is theirs.
+stub_lost_executable_bit() {
+    local f="$1"
+    hook_is_ours "$f" && [[ ! -x "$f" ]]
+}
+
+# True when <file> is a hook installed by this script (any release).
+hook_is_ours() {
+    local f="$1"
+    [[ -f "$f" ]] || return 1
+    grep -qE "$HOOK_OWNER_ERE" "$f" 2>/dev/null
+}
+
+# True when <file> is an old hook of ours that forwards to repo-local hooks
+# WITHOUT the trust gate (the planted-hook execution path).
+hook_dispatches_untrusted() {
+    local f="$1"
+    hook_needs_trust_upgrade "$f" || return 1
+    grep -q 'local_hook' "$f" 2>/dev/null
+}
+
+# Write the combined gitleaks + trust-gated dispatch pre-commit hook.
 write_precommit_hook() {
     local hook_path="$1"
     mkdir -p "$HOOKS_DIR"
-    cat > "$hook_path" << 'HOOK_EOF'
+    {
+        cat << 'HOOK_EOF'
 #!/usr/bin/env bash
 # Installed by dev-harden.sh — global pre-commit: secret scan + dispatch.
 # Runs gitleaks on the staged diff, then dispatches to the repository's own
-# pre-commit hook (.git/hooks/pre-commit), which core.hooksPath would
-# otherwise silently disable.
+# pre-commit hook when the repository trusts its hooks (see dispatch_target).
 # To bypass the secret scan for a single commit: SKIP_GITLEAKS=1 git commit
 set -o errexit
 set -o nounset
@@ -2421,136 +4317,230 @@ else
     printf '  Install it: brew install gitleaks (macOS) or https://github.com/gitleaks/gitleaks\n' >&2
 fi
 
-# Dispatch to the repo-local hook so frameworks (husky, lefthook,
-# pre-commit) keep working. Deliberately uses .git/hooks directly:
-# `git rev-parse --git-path hooks` would resolve back to THIS directory.
-git_dir="$(git rev-parse --git-dir 2>/dev/null)" || exit 0
-local_hook="${git_dir}/hooks/pre-commit"
-if [[ -x "$local_hook" ]]; then
-    exec "$local_hook" "$@"
-fi
-exit 0
 HOOK_EOF
+        hook_dispatch_function
+        cat << 'HOOK_EOF'
+
+local_hook="$(dispatch_target pre-commit)" || exit 0
+exec "$local_hook" "$@"
+HOOK_EOF
+    } > "$hook_path"
     chmod +x "$hook_path"
     print_info "Installed gitleaks + dispatch pre-commit hook at $hook_path"
 }
 
-apply_precommit_hook() {
-    print_header "Pre-commit Hook (gitleaks)"
+# Write the combined gitleaks + trust-gated dispatch pre-push hook. pre-commit
+# is skipped by --no-verify, IDE commits, amends and rebases; scanning the
+# commits actually being pushed is the last client-side gate before a secret
+# leaves the machine.
+write_prepush_hook() {
+    local hook_path="$1"
+    mkdir -p "$HOOKS_DIR"
+    {
+        cat << 'HOOK_EOF'
+#!/usr/bin/env bash
+# Installed by dev-harden.sh — global pre-push: secret scan + dispatch.
+# Runs gitleaks over every commit being pushed (not just the last staged
+# diff), then dispatches to the repository's own pre-push hook when the
+# repository trusts its hooks (see dispatch_target).
+# To bypass the secret scan for a single push: SKIP_GITLEAKS=1 git push
+set -o nounset
+set -o pipefail
 
-    local hook_path="${HOOKS_DIR}/pre-commit"
+# git feeds "<local ref> <local sha> <remote ref> <remote sha>" lines on
+# stdin. Buffer them: both the scan and the repo-local hook need them.
+push_updates="$(cat)"
 
-    if [[ -f "$hook_path" ]]; then
-        if grep -q 'gitleaks' "$hook_path" 2>/dev/null; then
-            # Our pre-dispatch hook version silently disabled repo-local
-            # hooks — offer the upgrade
-            if grep -q 'dev-harden.sh' "$hook_path" 2>/dev/null && \
-               ! grep -q 'local_hook' "$hook_path" 2>/dev/null; then
-                if prompt_yn "Upgrade dev-harden pre-commit hook to also dispatch to repo-local hooks?"; then
-                    write_precommit_hook "$hook_path"
-                fi
-            fi
-            return
-        fi
-        print_info "Existing pre-commit hook found — not overwriting"
-        return
+# $1 is the remote's name, or its URL when pushing to a bare URL.
+push_remote="${1:-}"
+
+# Print the rev-list arguments naming commits the TARGET remote lacks, for a
+# push that creates a ref (or updates one whose tip was never fetched). Only
+# this remote's tracking refs are excluded: a commit already pushed to some
+# other remote (a private fork) is still new to this one and must be scanned.
+# A bare URL has no tracking refs, so every reachable commit is scanned.
+unpushed_range() {
+    local local_sha="$1"
+    if [[ -n "$push_remote" ]] && git config --get "remote.${push_remote}.url" >/dev/null 2>&1; then
+        printf '%s --not --remotes=%s' "$local_sha" "$push_remote"
+        return 0
     fi
+    printf '%s' "$local_sha"
+}
 
-    if ! command -v gitleaks >/dev/null 2>&1; then
-        print_warn "gitleaks not found — install it for pre-commit secret scanning:"
-        printf '    macOS:  brew install gitleaks\n' >&2
-        printf '    Linux:  apt install gitleaks / dnf install gitleaks (or download from GitHub releases)\n' >&2
-    fi
-
-    if prompt_yn "Install gitleaks pre-commit hook at $hook_path?"; then
-        write_precommit_hook "$hook_path"
+gitleaks_scan_range() {
+    local range="$1"
+    if gitleaks git --help >/dev/null 2>&1; then
+        gitleaks git --log-opts="$range" --redact --verbose
+    else
+        gitleaks detect --source . --log-opts="$range" --redact --verbose
     fi
 }
 
-# Install thin dispatch stubs for every client-side hook type so that
-# redirecting core.hooksPath does not silently disable repo-local hooks
-# (the stub forwards to .git/hooks/<name> when present and executable).
+scan_pushed_commits() {
+    local _local_ref local_sha remote_ref remote_sha range
+    while read -r _local_ref local_sha remote_ref remote_sha; do
+        [[ -n "${local_sha:-}" ]] || continue
+        # All-zero local sha = branch deletion: nothing is uploaded.
+        [[ "$local_sha" =~ ^0+$ ]] && continue
+        if [[ "$remote_sha" =~ ^0+$ ]] || \
+           ! git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+            # New branch, or a remote tip we have not fetched: scan every
+            # commit the target remote is not known to have.
+            range="$(unpushed_range "$local_sha")"
+        else
+            range="${remote_sha}..${local_sha}"
+        fi
+        if ! gitleaks_scan_range "$range"; then
+            printf 'dev-harden pre-push: gitleaks flagged commits bound for %s — push blocked\n' "$remote_ref" >&2
+            printf '  Remove the secret from those commits and rotate it, or bypass once: SKIP_GITLEAKS=1 git push\n' >&2
+            return 1
+        fi
+    done << UPDATES_EOF
+$push_updates
+UPDATES_EOF
+}
+
+if [[ "${SKIP_GITLEAKS:-0}" = "1" ]]; then
+    :
+elif command -v gitleaks >/dev/null 2>&1; then
+    scan_pushed_commits || exit 1
+else
+    printf 'dev-harden pre-push: gitleaks not installed — secret scan SKIPPED\n' >&2
+    printf '  Install it: brew install gitleaks (macOS) or https://github.com/gitleaks/gitleaks\n' >&2
+fi
+
+HOOK_EOF
+        hook_dispatch_function
+        cat << 'HOOK_EOF'
+
+local_hook="$(dispatch_target pre-push)" || exit 0
+if [[ -z "$push_updates" ]]; then
+    exec "$local_hook" "$@" < /dev/null
+fi
+exec "$local_hook" "$@" << UPDATES_EOF
+$push_updates
+UPDATES_EOF
+HOOK_EOF
+    } > "$hook_path"
+    chmod +x "$hook_path"
+    print_info "Installed gitleaks + dispatch pre-push hook at $hook_path"
+}
+
+# Write one trust-gated dispatch stub (any hook type without a secret scan).
+write_dispatch_stub() {
+    local hook_path="$1"
+    {
+        cat << 'DISPATCH_EOF'
+#!/usr/bin/env bash
+# Installed by dev-harden.sh — dispatch stub.
+# core.hooksPath redirects all hooks to this directory; this stub forwards to
+# the repository's own hook when the repository trusts its hooks.
+set -o nounset
+
+DISPATCH_EOF
+        hook_dispatch_function
+        cat << 'DISPATCH_EOF'
+
+local_hook="$(dispatch_target "$(basename "$0")")" || exit 0
+exec "$local_hook" "$@"
+DISPATCH_EOF
+    } > "$hook_path"
+    chmod +x "$hook_path"
+}
+
+# Print the gitleaks install hint shown when a scanning hook is offered.
+gitleaks_install_hint() {
+    print_warn "gitleaks not found — install it for secret scanning in git hooks:"
+    printf '    macOS:  brew install gitleaks\n' >&2
+    printf '    Linux:  apt install gitleaks / dnf install gitleaks (or download from GitHub releases)\n' >&2
+}
+
+# Offer to install or upgrade one of our scanning hooks (pre-commit/pre-push).
+# Arguments: hook name, writer function, one-line purpose for the prompt.
+apply_scanning_hook() {
+    local name="$1" writer="$2" purpose="$3"
+    local hook_path="${HOOKS_DIR}/${name}"
+
+    if [[ -f "$hook_path" ]]; then
+        if hook_needs_trust_upgrade "$hook_path"; then
+            if prompt_yn "Upgrade the dev-harden ${name} hook (${purpose}, trust-gated repo-local dispatch)?"; then
+                "$writer" "$hook_path"
+            fi
+            return 0
+        fi
+        hook_is_ours "$hook_path" || \
+            print_info "Existing ${name} hook found — not overwriting (user-managed)"
+        return 0
+    fi
+
+    command -v gitleaks >/dev/null 2>&1 || gitleaks_install_hint
+
+    if prompt_yn "Install gitleaks ${name} hook at ${hook_path} (${purpose})?"; then
+        "$writer" "$hook_path"
+    fi
+}
+
+apply_precommit_hook() {
+    print_header "Pre-commit Hook (gitleaks)"
+    apply_scanning_hook pre-commit write_precommit_hook "scans the staged diff"
+}
+
+apply_prepush_hook() {
+    print_header "Pre-push Hook (gitleaks)"
+    apply_scanning_hook pre-push write_prepush_hook "scans every commit being pushed"
+}
+
+# Install trust-gated dispatch stubs for every other client-side hook type so
+# redirecting core.hooksPath does not silently disable repo-local hooks in
+# repositories that opt in. Also upgrades our own pre-trust-gate stubs, which
+# forwarded to ANY repo-local hook (the planted-hook execution path).
 apply_dispatch_hooks() {
     # Only relevant when hooks are globally redirected to our directory
     local hooks_path_cfg
-    hooks_path_cfg="$(git config --global --get core.hooksPath 2>/dev/null || true)"
+    hooks_path_cfg="$(git_cfg_get core.hooksPath)"
     local expanded_cfg="${hooks_path_cfg/#\~/$HOME}"
     if [[ "$expanded_cfg" != "$HOOKS_DIR" ]]; then
         return 0
     fi
 
-    local missing=() name
+    local pending=() name f
     for name in "${DISPATCH_HOOK_NAMES[@]}"; do
-        if [[ ! -f "${HOOKS_DIR}/${name}" ]]; then
-            missing+=("$name")
+        f="${HOOKS_DIR}/${name}"
+        if [[ ! -f "$f" ]] || hook_needs_trust_upgrade "$f" || stub_lost_executable_bit "$f"; then
+            pending+=("$name")
         fi
     done
 
-    if [[ ${#missing[@]} -eq 0 ]]; then
+    if [[ ${#pending[@]} -eq 0 ]]; then
         return 0
     fi
 
     print_header "Repo-local Hook Dispatch"
     printf '  core.hooksPath redirects ALL hooks to %s.\n' "$HOOKS_DIR" >&2
-    printf '  Dispatch stubs forward each hook type to the repository'\''s own\n' >&2
-    printf '  .git/hooks/ so frameworks like husky, lefthook and pre-commit\n' >&2
-    printf '  keep working. Missing stubs: %d\n\n' "${#missing[@]}" >&2
+    printf '  Dispatch stubs forward each hook type to the repository'\''s own hooks\n' >&2
+    printf '  (lefthook, pre-commit framework) ONLY in repositories you trust:\n' >&2
+    printf '      git config %s true      # run inside the repository\n' "$HOOK_TRUST_KEY" >&2
+    printf '  Untrusted repositories never run their own hooks, so a hook planted in a\n' >&2
+    printf '  git dir stays inert. Stubs to install or upgrade: %d\n\n' "${#pending[@]}" >&2
 
-    if ! prompt_yn "Install dispatch stubs for ${#missing[@]} hook type(s)?"; then
+    if ! prompt_yn "Install trust-gated dispatch stubs for ${#pending[@]} hook type(s)?"; then
         print_warn "Without dispatch stubs, repo-local hooks will NOT run while core.hooksPath is set"
         return 0
     fi
 
     mkdir -p "$HOOKS_DIR"
-    for name in "${missing[@]}"; do
-        cat > "${HOOKS_DIR}/${name}" << 'DISPATCH_EOF'
-#!/usr/bin/env bash
-# Installed by dev-harden.sh — dispatch stub.
-# core.hooksPath redirects all hooks to this directory; this stub forwards
-# to the repository's own hook so repo-local hooks keep working.
-# Deliberately uses .git/hooks directly: `git rev-parse --git-path hooks`
-# would resolve back to THIS directory and recurse.
-set -o nounset
-hook_name="$(basename "$0")"
-git_dir="$(git rev-parse --git-dir 2>/dev/null)" || exit 0
-local_hook="${git_dir}/hooks/${hook_name}"
-if [[ -x "$local_hook" ]]; then
-    exec "$local_hook" "$@"
-fi
-exit 0
-DISPATCH_EOF
-        chmod +x "${HOOKS_DIR}/${name}"
+    for name in "${pending[@]}"; do
+        write_dispatch_stub "${HOOKS_DIR}/${name}"
     done
-    print_info "Installed ${#missing[@]} dispatch stub(s) in $HOOKS_DIR"
+    print_info "Installed ${#pending[@]} trust-gated dispatch stub(s) in $HOOKS_DIR"
 }
 
-apply_global_gitignore() {
-    print_header "Global Gitignore"
-
-    local excludes_file
-    excludes_file="$(git config --global --get core.excludesFile 2>/dev/null || true)"
-
-    if [[ -n "$excludes_file" ]]; then
-        local expanded_path
-        expanded_path="${excludes_file/#\~/$HOME}"
-        print_info "core.excludesFile already set to $excludes_file"
-        if [[ -f "$expanded_path" ]]; then
-            local has_security_patterns=false
-            if grep -q '\.env' "$expanded_path" 2>/dev/null && \
-               grep -q '\*\.pem' "$expanded_path" 2>/dev/null; then
-                has_security_patterns=true
-            fi
-            if [[ "$has_security_patterns" = false ]]; then
-                print_warn "Your global gitignore lacks secret patterns (.env, *.pem, *.key) — consider adding them"
-            fi
-        fi
-        return
-    fi
-
-    if prompt_yn "Create global gitignore with security patterns at $GLOBAL_GITIGNORE?"; then
-        mkdir -p "$(dirname "$GLOBAL_GITIGNORE")"
-        cat > "$GLOBAL_GITIGNORE" << 'GITIGNORE_EOF'
-# === Security: secrets & credentials ===
+# Print the secret-pattern block of the global gitignore (data, stdout). It
+# is written into a new file and appended to an existing one that lacks it.
+gitignore_secret_block() {
+    cat << 'GITIGNORE_EOF'
+# === Security: secrets & credentials (dev-harden.sh) ===
 .env
 .env.*
 !.env.example
@@ -2569,6 +4559,12 @@ service-account*.json
 # === Security: Terraform state (contains secrets) ===
 *.tfstate
 *.tfstate.backup
+GITIGNORE_EOF
+}
+
+# Print the OS/IDE convenience block, only used for a freshly created file.
+gitignore_artifact_block() {
+    cat << 'GITIGNORE_EOF'
 
 # === OS artifacts ===
 .DS_Store
@@ -2582,10 +4578,47 @@ Desktop.ini
 *.swo
 *~
 GITIGNORE_EOF
-        print_info "Created $GLOBAL_GITIGNORE"
+}
 
+# Make sure the global gitignore git reads carries the secret patterns. An
+# existing file is only ever APPENDED to — it is the user's, and may sit at
+# git's default location with core.excludesFile unset.
+apply_global_gitignore() {
+    print_header "Global Gitignore"
+
+    local configured path
+    configured="$(git_cfg_get core.excludesFile)"
+    path="$(global_gitignore_path)"
+
+    if [[ -f "$path" ]]; then
+        if gitignore_has_secret_patterns "$path"; then
+            print_info "Global gitignore ${path} already has the secret patterns"
+            return 0
+        fi
+        if [[ ! -w "$path" ]]; then
+            print_warn "Global gitignore ${path} lacks secret patterns (.env, *.pem, *.key) and is not writable — add them where it is managed"
+            return 0
+        fi
+        if prompt_yn "Append secret patterns to your existing global gitignore at ${path}?"; then
+            { printf '\n'; gitignore_secret_block; } >> "$path"
+            print_info "Appended secret patterns to ${path}"
+        fi
+        return 0
+    fi
+
+    prompt_yn "Create global gitignore with security patterns at ${path}?" || return 0
+    if ! mkdir -p "$(dirname "$path")" 2>/dev/null; then
+        print_warn "Cannot create $(dirname "$path") for the global gitignore — fix core.excludesFile (${configured})"
+        return 0
+    fi
+    { gitignore_secret_block; gitignore_artifact_block; } > "$path"
+    print_info "Created ${path}"
+
+    # Unset is fine when the file sits at git's default location; pin the key
+    # only for the classic path, in the literal ~ form git expands itself.
+    if [[ -z "$configured" ]] && [[ "$path" == "$GLOBAL_GITIGNORE" ]]; then
         # shellcheck disable=SC2088 # Intentional: git config stores literal ~
-        git config --global core.excludesFile "~/.config/git/ignore"
+        git_cfg_set_global core.excludesFile "~/.config/git/ignore"
         print_info "Set core.excludesFile = ~/.config/git/ignore"
     fi
 }
@@ -2595,13 +4628,13 @@ apply_signing_config() {
 
     # Always safe to set format and allowed signers
     if setting_needs_change "gpg.format" "ssh"; then
-        git config --global gpg.format ssh
+        git_cfg_set_global gpg.format ssh
         print_info "Set gpg.format = ssh"
     fi
     # shellcheck disable=SC2088 # Intentional: git config stores literal ~
     local signers_path="~/.config/git/allowed_signers"
     if setting_needs_change "gpg.ssh.allowedSignersFile" "$signers_path"; then
-        git config --global gpg.ssh.allowedSignersFile "$signers_path"
+        git_cfg_set_global gpg.ssh.allowedSignersFile "$signers_path"
         print_info "Set gpg.ssh.allowedSignersFile = $signers_path"
     fi
 
@@ -2640,7 +4673,7 @@ detect_existing_keys() {
 
     # Check if a signing key is already configured
     local configured_key
-    configured_key="$(git config --global --get user.signingkey 2>/dev/null || true)"
+    configured_key="$(git_cfg_get user.signingkey)"
     if [[ -n "$configured_key" ]]; then
         local expanded_key
         expanded_key="${configured_key/#\~/$HOME}"
@@ -2662,9 +4695,12 @@ detect_existing_keys() {
         fi
     fi
 
-    # Check common ed25519 key locations (dedicated signing keys first, then general)
+    # Check common key locations: dedicated signing keys first (hardware-backed,
+    # then hybrid post-quantum, then ed25519), then general-purpose keys. A
+    # general-purpose hybrid key comes last: forges may not accept it yet, so
+    # it is only picked when nothing classical exists.
     local priv_path pub_path
-    for key_type in id_ed25519_sk_signing id_ecdsa_sk_signing id_ed25519_signing id_ed25519_sk id_ed25519; do
+    for key_type in id_ed25519_sk_signing id_ecdsa_sk_signing id_mldsa44_ed25519_signing id_ed25519_signing id_ed25519_sk id_ed25519 id_mldsa44_ed25519; do
         priv_path="${SSH_DIR}/${key_type}"
         pub_path="${priv_path}.pub"
         if [[ -f "$pub_path" ]]; then
@@ -2687,11 +4723,12 @@ detect_existing_keys() {
 
         pub_path="${identity_path}.pub"
         if [[ -f "$pub_path" ]]; then
-            # Only use ed25519, ed25519-sk, or ecdsa-sk keys for signing
+            # Only use ed25519, ed25519-sk, ecdsa-sk or hybrid post-quantum
+            # keys for signing
             local key_type_str
             key_type_str="$(head -1 "$pub_path" 2>/dev/null || true)"
             case "$key_type_str" in
-                ssh-ed25519*|sk-ssh-ed25519*|sk-ecdsa-sha2*)
+                ssh-ed25519*|sk-ssh-ed25519*|sk-ecdsa-sha2*|ssh-mldsa44-ed25519\ *)
                     SIGNING_KEY_FOUND=true
 
                     SIGNING_PUB_PATH="$pub_path"
@@ -2764,13 +4801,14 @@ EOF
 # label is a human display string; sock is the agent socket holding the key
 # (kind=agent) or empty (kind=disk). git signs with the agent at SSH_AUTH_SOCK,
 # so the holding socket is carried through to warn/verify against the RIGHT
-# agent. Hardware-backed (sk) keys are listed FIRST. Modern algorithms only. A
+# agent. Hardware-backed (sk) keys are listed FIRST, then hybrid post-quantum
+# keys, then the remaining software keys. Modern algorithms only. A
 # disk key whose blob already lives in an agent is omitted (prefer the agent).
 list_signing_candidates() {
     local agent_blobs
     agent_blobs="$(list_agent_pub_blobs)"
 
-    local sk_out="" other_out=""
+    local sk_out="" pq_out="" other_out=""
     local keytype label rec blob
 
     # Agent-held keys — iterate sockets directly so each key carries the socket
@@ -2780,10 +4818,7 @@ list_signing_candidates() {
         [[ -n "$sock" ]] || continue
         while IFS= read -r key; do
             [[ -n "$key" ]] || continue
-            case "$key" in
-                ssh-ed25519\ *|sk-ssh-ed25519*|ecdsa-sha2-*\ *|sk-ecdsa-sha2*) ;;
-                *) continue ;;
-            esac
+            is_signing_key_type "${key%% *}" || continue
             blob="$(printf '%s' "$key" | awk '{print $2}')"
             [[ -n "$blob" ]] || continue
             case "$seen_blobs" in *"|${blob}|"*) continue ;; esac
@@ -2792,6 +4827,8 @@ list_signing_candidates() {
             label="[agent:${agent_type}] $(agent_key_label "$key")"
             case "$keytype" in
                 sk-*) printf -v rec '%s\t%s\t%s\t%s\t%s\n' agent 1 "$key" "$label" "$sock"; sk_out="${sk_out}${rec}" ;;
+                "$PQ_SIGNATURE_KEY_TYPE")
+                      printf -v rec '%s\t%s\t%s\t%s\t%s\n' agent 0 "$key" "$label" "$sock"; pq_out="${pq_out}${rec}" ;;
                 *)    printf -v rec '%s\t%s\t%s\t%s\t%s\n' agent 0 "$key" "$label" "$sock"; other_out="${other_out}${rec}" ;;
             esac
         done <<INNER_EOF
@@ -2822,10 +4859,7 @@ EOF
         seen_paths="${seen_paths}|${path}|"
         is_public_key_file "$path" || continue
         keytype="$(awk 'NR==1{print $1}' "$path" 2>/dev/null || true)"
-        case "$keytype" in
-            ssh-ed25519|sk-ssh-ed25519*|ecdsa-sha2-*|sk-ecdsa-sha2*) ;;
-            *) continue ;;
-        esac
+        is_signing_key_type "$keytype" || continue
         blob="$(awk 'NR==1{print $2}' "$path" 2>/dev/null || true)"
         if [[ -n "$blob" ]]; then
             case "$agent_blobs" in *"$blob"*) continue ;; esac
@@ -2836,13 +4870,36 @@ EOF
         [[ -n "$comment" ]] && label="${label} (${comment})"
         case "$keytype" in
             sk-*) printf -v rec '%s\t%s\t%s\t%s\t%s\n' disk 1 "$path" "$label" ""; sk_out="${sk_out}${rec}" ;;
+            "$PQ_SIGNATURE_KEY_TYPE")
+                  printf -v rec '%s\t%s\t%s\t%s\t%s\n' disk 0 "$path" "$label" ""; pq_out="${pq_out}${rec}" ;;
             *)    printf -v rec '%s\t%s\t%s\t%s\t%s\n' disk 0 "$path" "$label" ""; other_out="${other_out}${rec}" ;;
         esac
     done <<EOF
 $pubpaths
 EOF
 
-    printf '%s%s' "$sk_out" "$other_out"
+    printf '%s%s%s' "$sk_out" "$pq_out" "$other_out"
+}
+
+# Print the generate/skip choices of the signing wizard. <any_sk> is true when
+# a hardware-backed key already exists. A hardware-backed key stays the
+# recommendation: key theft is the realistic threat to a signing key today,
+# and no security key can hold a post-quantum SSH key yet. The hybrid type is
+# offered, not recommended, while forges and vault agents catch up. Keep the
+# literal "Signing key options:" header — interactive tests anchor on it.
+print_signing_generation_options() {
+    local any_sk="$1"
+    printf '\n  Signing key options:\n' >&2
+    printf '    g) Generate a new ed25519 SSH key (software)\n' >&2
+    if ssh_supports_pq_signatures; then
+        printf '    p) Generate a post-quantum hybrid (%s) SSH key (software) — your forge and SSH agent may not accept it yet\n' "$PQ_SIGNATURE_KEYGEN_TYPE" >&2
+    fi
+    if [[ "$any_sk" = true ]]; then
+        printf '    h) Generate a hardware-backed (-sk) SSH key (FIDO2/security key)\n' >&2
+    else
+        printf '    h) Generate a hardware-backed (-sk) SSH key (FIDO2/security key) — recommended; none found\n' >&2
+    fi
+    printf '    s) Skip signing setup (e.g. in an agent container where humans sign at PR merge)\n' >&2
 }
 
 signing_wizard() {
@@ -2878,28 +4935,30 @@ EOF
         printf '\n  No existing SSH keys found in your agents or on disk.\n' >&2
     fi
 
-    # Generation/skip options. Keep the literal "Signing key options:" header —
-    # interactive tests anchor on it.
-    printf '\n  Signing key options:\n' >&2
-    printf '    g) Generate a new ed25519 SSH key (software)\n' >&2
-    if [[ "$any_sk" = true ]]; then
-        printf '    h) Generate a hardware-backed (-sk) SSH key (FIDO2/security key)\n' >&2
-    else
-        printf '    h) Generate a hardware-backed (-sk) SSH key (FIDO2/security key) — recommended; none found\n' >&2
-    fi
-    printf '    s) Skip signing setup (e.g. in an agent container where humans sign at PR merge)\n' >&2
+    print_signing_generation_options "$any_sk"
 
-    local choice prompt
+    local choice prompt letters="g/h/s"
+    if ssh_supports_pq_signatures; then
+        letters="g/p/h/s"
+    fi
     if (( n > 0 )); then
-        prompt="Choose a key [1-${n}] or [g/h/s]: "
+        prompt="Choose a key [1-${n}] or [${letters}]: "
     else
-        prompt="Choose [g/h/s]: "
+        prompt="Choose [${letters}]: "
     fi
     printf '\n  %s' "$prompt" >&2
     read -r choice </dev/tty || choice="s"
 
     case "$choice" in
         g|G) SIGNING_KEY_FOUND=false; generate_ssh_key ;;
+        p|P)
+            if ! ssh_supports_pq_signatures; then
+                print_info "This OpenSSH client cannot generate a ${PQ_SIGNATURE_KEYGEN_TYPE} key (needs 10.6+) — skipping signing setup."
+                return
+            fi
+            SIGNING_KEY_FOUND=false
+            generate_ssh_key "$PQ_SIGNATURE_KEYGEN_TYPE"
+            ;;
         h|H) SIGNING_KEY_FOUND=false; generate_fido2_key ;;
         s|S|"") print_info "Skipping signing setup."; return ;;
         *)
@@ -3159,33 +5218,123 @@ EOF
     audit_ssh_private_keys
 }
 
+# Public-key material behind a user.signingkey value (key:: literal, inline
+# key, or a .pub path). Prints nothing when it cannot be resolved.
+signing_key_material() {
+    local signing_key="$1" line
+    case "$signing_key" in
+        key::*) line="${signing_key#key::}" ;;
+        ssh-*|ecdsa-*|sk-*) line="$signing_key" ;;
+        *)
+            signing_key_file_material "${signing_key/#\~/$HOME}"
+            return 0
+            ;;
+    esac
+    is_public_key_material "$line" && printf '%s\n' "$line"
+    return 0
+}
+
+# Print the public-key line behind a signing key FILE: the file itself when
+# it is a .pub, otherwise the .pub next to a private-key path (git accepts
+# both for user.signingkey). Prints nothing when neither holds public
+# material; private key content is never printed.
+signing_key_file_material() {
+    local key_path="$1" candidate line
+    for candidate in "$key_path" "${key_path}.pub"; do
+        [[ -f "$candidate" ]] || continue
+        line="$(head -1 "$candidate" 2>/dev/null || true)"
+        if is_public_key_material "$line"; then
+            printf '%s\n' "$line"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# True when allowed_signers has a line that lists <email> among its
+# principals AND carries the key <blob>. A key listed only under another
+# address does not verify commits made as <email>.
+allowed_signers_lists() {
+    local email="$1" blob="$2"
+    [[ -f "$ALLOWED_SIGNERS_FILE" ]] || return 1
+    awk -v email="$email" -v blob="$blob" '
+        {
+            listed = 0
+            count = split($1, principals, ",")
+            for (i = 1; i <= count; i++) if (principals[i] == email) listed = 1
+            if (!listed) next
+            for (i = 2; i <= NF; i++) if ($i == blob) { found = 1; exit }
+        }
+        END { exit found ? 0 : 1 }
+    ' "$ALLOWED_SIGNERS_FILE"
+}
+
+# Offer to revoke the signing key being retired. SSH signatures have no
+# expiry, but git honours gpg.ssh.revocationFile (an OpenSSH KRL or a plain
+# list of revoked public keys): local verification then rejects anything
+# signed with the old key, e.g. by someone who stole it. Forge-side
+# verification is separate — delete the key there too.
+offer_signing_key_revocation() {
+    local signing_key="$1" material
+    material="$(signing_key_material "$signing_key")"
+    [[ -n "$material" ]] || return 0
+
+    # shellcheck disable=SC2088 # Intentional: git config stores literal ~
+    local cfg_path="~/.config/git/revoked_signers"
+    if [[ "$AUTO_YES" = true ]]; then
+        print_info "Not revoking the old key in -y mode (old signatures would stop verifying). Re-run interactively to revoke it."
+        return 0
+    fi
+    if ! prompt_yn "Revoke the old key for local signature verification (adds it to ${REVOKED_SIGNERS_FILE})?" "n"; then
+        return 0
+    fi
+    mkdir -p "$(dirname "$REVOKED_SIGNERS_FILE")"
+    if ! grep -qF "$(printf '%s' "$material" | awk '{print $2}')" "$REVOKED_SIGNERS_FILE" 2>/dev/null; then
+        printf '%s\n' "$(printf '%s' "$material" | awk '{print $1" "$2}')" >> "$REVOKED_SIGNERS_FILE"
+    fi
+    chmod 644 "$REVOKED_SIGNERS_FILE"
+    git_cfg_set_global gpg.ssh.revocationFile "$cfg_path"
+    print_info "Revoked: signatures by that key now fail local verification (gpg.ssh.revocationFile = ${cfg_path})"
+    print_info "Also delete the key from your forge's Signing keys list so the forge stops showing it as Verified."
+}
+
+# Drop every allowed_signers line carrying the retired signing key, whatever
+# form user.signingkey had (key file, inline key, or key:: agent literal).
+# The file is rewritten in place so its permissions (or symlink) survive.
+remove_from_allowed_signers() {
+    local signing_key="$1" blob tmpfile
+    [[ -f "$ALLOWED_SIGNERS_FILE" ]] || return 0
+    blob="$(signing_key_material "$signing_key" | awk '{print $2}')"
+    [[ -n "$blob" ]] || return 0
+    grep -qF "$blob" "$ALLOWED_SIGNERS_FILE" 2>/dev/null || return 0
+
+    tmpfile="$(mktemp -t dev-harden-signers.XXXXXX)"
+    register_temp_path "$tmpfile"
+    grep -vF "$blob" "$ALLOWED_SIGNERS_FILE" > "$tmpfile" 2>/dev/null || true
+    cat "$tmpfile" > "$ALLOWED_SIGNERS_FILE"
+    rm -f "$tmpfile"
+    print_info "Removed key from $ALLOWED_SIGNERS_FILE"
+}
+
 reset_signing() {
     print_header "Reset Signing Configuration"
 
     local signing_key
-    signing_key="$(git config --global --get user.signingkey 2>/dev/null || true)"
+    signing_key="$(git_cfg_get user.signingkey)"
 
     if [[ -n "$signing_key" ]]; then
         printf '  Current signing key: %s\n' "$signing_key" >&2
 
         # Remove git config entries
-        git config --global --unset user.signingkey 2>/dev/null || true
-        git config --global --unset commit.gpgsign 2>/dev/null || true
-        git config --global --unset tag.gpgsign 2>/dev/null || true
-        git config --global --unset tag.forceSignAnnotated 2>/dev/null || true
+        git_cfg_unset_global user.signingkey
+        git_cfg_unset_global commit.gpgsign
+        git_cfg_unset_global tag.gpgsign
+        git_cfg_unset_global tag.forceSignAnnotated
         print_info "Removed signing configuration from git config"
 
-        # Remove allowed_signers entry if the key file exists
-        local key_path="${signing_key/#\~/$HOME}"
-        if [[ -f "$key_path" ]] && [[ -f "$ALLOWED_SIGNERS_FILE" ]]; then
-            local pub_key
-            pub_key="$(cat "$key_path")"
-            local tmpfile
-            tmpfile="$(mktemp -t dev-harden-signers.XXXXXX)"
-            grep -vF "$pub_key" "$ALLOWED_SIGNERS_FILE" > "$tmpfile" 2>/dev/null || true
-            mv "$tmpfile" "$ALLOWED_SIGNERS_FILE"
-            print_info "Removed key from $ALLOWED_SIGNERS_FILE"
-        fi
+        offer_signing_key_revocation "$signing_key"
+
+        remove_from_allowed_signers "$signing_key"
     else
         print_info "No signing key in git config"
     fi
@@ -3219,6 +5368,7 @@ reset_signing() {
     for candidate in \
         "${SSH_DIR}/id_ed25519_sk_signing" "${SSH_DIR}/id_ed25519_sk_signing.pub" \
         "${SSH_DIR}/id_ecdsa_sk_signing"   "${SSH_DIR}/id_ecdsa_sk_signing.pub" \
+        "${SSH_DIR}/id_mldsa44_ed25519_signing" "${SSH_DIR}/id_mldsa44_ed25519_signing.pub" \
         "${SSH_DIR}/id_ed25519_signing"    "${SSH_DIR}/id_ed25519_signing.pub"; do
         if [[ -f "$candidate" ]] && [[ "$seen_paths" != *"|${candidate}|"* ]]; then
             key_files+=("$candidate")
@@ -3266,13 +5416,34 @@ enable_signing() {
         print_warn "$pub_path does not look like an SSH public key — not enabling signing"
         return
     fi
-    git config --global user.signingkey "$pub_path"
-    git config --global commit.gpgsign true
-    git config --global tag.gpgsign true
-    git config --global tag.forceSignAnnotated true
+    git_cfg_set_global user.signingkey "$pub_path"
+    git_cfg_set_global commit.gpgsign true
+    git_cfg_set_global tag.gpgsign true
+    git_cfg_set_global tag.forceSignAnnotated true
     print_info "Signing enabled: commits and tags will be signed with $pub_path"
+    pin_fido_signing_program "$pub_path"
+    pin_pq_signing_program "$pub_path"
     setup_allowed_signers
     verify_signing_setup "$pub_path"
+    print_forge_registration "$(head -1 "$pub_path" 2>/dev/null || true)"
+}
+
+# Tell the user to register the public key as a SIGNING key on their forge.
+# Without that step every commit shows "Unverified" even though signing works.
+print_forge_registration() {
+    local pub_key="$1"
+    printf '\n  %bRegister this key on your forge as a SIGNING key%b (otherwise commits show\n' "$BOLD" "$RESET" >&2
+    printf '  "Unverified"). An authentication key entry does not count:\n' >&2
+    printf '    • GitHub:  Settings → SSH and GPG keys → New SSH key → Key type: Signing Key\n' >&2
+    printf '    • GitLab:  Preferences → SSH Keys → Usage type: Signing (or Authentication & Signing)\n' >&2
+    printf '    • Gitea/Forgejo: Settings → SSH / GPG Keys → Add Key, then Verify\n' >&2
+    if [[ -n "$pub_key" ]] && is_public_key_material "$pub_key"; then
+        printf '  Public key to paste:\n    %s\n' "$pub_key" >&2
+    fi
+    if [[ "${pub_key%% *}" == "$PQ_SIGNATURE_KEY_TYPE" ]]; then
+        printf '  %bNote:%b your forge may not accept this key type yet. If it rejects the key,\n' "$YELLOW" "$RESET" >&2
+        printf '  commits stay "Unverified" there while local verification keeps working.\n' >&2
+    fi
 }
 
 # Enable signing with an agent-held public key (no file on disk). Sets
@@ -3286,12 +5457,14 @@ enable_signing_agent_key() {
         print_warn "Selected agent key does not look like an SSH public key — not enabling signing"
         return
     fi
-    git config --global user.signingkey "key::${pub_key}"
-    git config --global commit.gpgsign true
-    git config --global tag.gpgsign true
-    git config --global tag.forceSignAnnotated true
+    git_cfg_set_global user.signingkey "key::${pub_key}"
+    git_cfg_set_global commit.gpgsign true
+    git_cfg_set_global tag.gpgsign true
+    git_cfg_set_global tag.forceSignAnnotated true
     print_info "Signing enabled: commits and tags will be signed with an agent-held key (no key file on disk)"
+    pin_pq_signing_program "key::${pub_key}"
     setup_allowed_signers "$pub_key"
+    print_forge_registration "$pub_key"
 
     # git signs commits via the agent at SSH_AUTH_SOCK. If this key lives in a
     # DIFFERENT agent (e.g. picked from Bitwarden while SSH_AUTH_SOCK points at
@@ -3353,7 +5526,13 @@ verify_signing_setup() {
 
     local tmpdir
     tmpdir="$(mktemp -d -t dev-harden-verify.XXXXXX)"
+    register_temp_path "$tmpdir"
     printf 'dev-harden signing verification\n' > "${tmpdir}/msg"
+
+    # Sign and verify with the program git itself will run, so the test fails
+    # here when git would fail later.
+    local keygen
+    keygen="$(signing_program)"
 
     local verify_ok=false
     # Keep sign stderr visible — it carries the touch/passphrase/approval prompts
@@ -3364,13 +5543,13 @@ verify_signing_setup() {
         # in a different agent than the ambient SSH_AUTH_SOCK).
         printf '%s\n' "$pub_key" > "${tmpdir}/key.pub"
         if SSH_AUTH_SOCK="${sock:-${SSH_AUTH_SOCK:-}}" \
-               ssh-keygen -Y sign -U -n git -f "${tmpdir}/key.pub" "${tmpdir}/msg" >/dev/null && \
-           ssh-keygen -Y verify -n git -f "$ALLOWED_SIGNERS_FILE" -I "$SIGNING_PRINCIPAL" \
+               "$keygen" -Y sign -U -n git -f "${tmpdir}/key.pub" "${tmpdir}/msg" >/dev/null && \
+           "$keygen" -Y verify -n git -f "$ALLOWED_SIGNERS_FILE" -I "$SIGNING_PRINCIPAL" \
                -s "${tmpdir}/msg.sig" < "${tmpdir}/msg" >/dev/null 2>&1; then
             verify_ok=true
         fi
-    elif ssh-keygen -Y sign -n git -f "$priv_path" "${tmpdir}/msg" >/dev/null && \
-       ssh-keygen -Y verify -n git -f "$ALLOWED_SIGNERS_FILE" -I "$SIGNING_PRINCIPAL" \
+    elif "$keygen" -Y sign -n git -f "$priv_path" "${tmpdir}/msg" >/dev/null && \
+       "$keygen" -Y verify -n git -f "$ALLOWED_SIGNERS_FILE" -I "$SIGNING_PRINCIPAL" \
            -s "${tmpdir}/msg.sig" < "${tmpdir}/msg" >/dev/null 2>&1; then
         verify_ok=true
     fi
@@ -3385,8 +5564,17 @@ verify_signing_setup() {
     fi
 }
 
+# ssh-keygen needs the terminal for the passphrase prompt; stdin may be a pipe
+# (curl | bash).
+run_keygen_interactive() {
+    ssh-keygen "$@" </dev/tty
+}
+
+# Generate a software signing key of <keygen type> (default ed25519) under its
+# dedicated name, ~/.ssh/id_<type>_signing.
 generate_ssh_key() {
-    local key_path="${SSH_DIR}/id_ed25519_signing"
+    local keygen_type="${1:-ed25519}"
+    local key_path="${SSH_DIR}/id_${keygen_type//-/_}_signing"
 
     if [[ -f "$key_path" ]]; then
         print_info "$key_path already exists — using existing key"
@@ -3395,19 +5583,19 @@ generate_ssh_key() {
         return
     fi
 
-    printf '  Generating ed25519 SSH key...\n' >&2
+    printf '  Generating %s SSH key...\n' "$keygen_type" >&2
 
     local email
-    email="$(git config --global --get user.email 2>/dev/null || true)"
+    email="$(git_cfg_get user.email)"
     if [[ -z "$email" ]]; then
-        printf '  Enter email for key comment: ' >&2
-        read -r email </dev/tty || email="git-signing"
+        email="$(prompt_line '  Enter email for key comment: ')"
+        [[ -n "$email" ]] || email="git-signing"
     fi
 
     mkdir -p "$SSH_DIR"
     chmod 700 "$SSH_DIR"
 
-    ssh-keygen -t ed25519 -C "$email" -f "$key_path" </dev/tty
+    run_keygen_interactive -t "$keygen_type" -C "$email" -f "$key_path" || true
 
     if [[ -f "${key_path}.pub" ]]; then
         SIGNING_KEY_FOUND=true
@@ -3453,6 +5641,121 @@ detect_fido2_sk_type() {
     fi
     # Default — try ed25519-sk; generate_fido2_key handles the fallback
     printf 'ed25519-sk'
+}
+
+# Print the path of an ssh-keygen on macOS that can talk to a FIDO security
+# key, or nothing. Apple's /usr/bin/ssh-keygen ships an ssh-sk-helper built
+# without libfido2 ("No FIDO SecurityKeyProvider specified"); Homebrew's
+# openssh links it in. Detected by the helper next to the resolved binary —
+# NOT by running ssh-keygen, which would block waiting for a touch.
+macos_fido_keygen() {
+    local brew_path real_path brew_dir
+    for brew_path in /opt/homebrew/bin/ssh-keygen /usr/local/bin/ssh-keygen; do
+        [[ -x "$brew_path" ]] || continue
+        real_path="$(readlink "$brew_path" 2>/dev/null || true)"
+        [[ -n "$real_path" ]] || continue
+        # Relative symlink: resolve against the parent directory.
+        brew_dir="$(cd "$(dirname "$brew_path")" && cd "$(dirname "$real_path")" && pwd)"
+        if [[ -x "${brew_dir}/../libexec/ssh-sk-helper" ]]; then
+            printf '%s' "$brew_path"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# True when the signing key FILE <file> (a .pub, or a private-key path with a
+# .pub beside it) is a FIDO security-key (sk-*) key.
+is_security_key_pub() {
+    case "$(signing_key_file_material "$1")" in
+        sk-*) return 0 ;;
+    esac
+    return 1
+}
+
+# Print the program git runs to sign and verify with SSH keys:
+# gpg.ssh.program when set, otherwise the first ssh-keygen on PATH.
+signing_program() {
+    local program
+    program="$(git_cfg_get gpg.ssh.program)"
+    program="${program/#\~/$HOME}"
+    printf '%s' "${program:-ssh-keygen}"
+}
+
+# git signs with whichever ssh-keygen is first on PATH. On macOS that is
+# Apple's for every GUI client and IDE (their PATH has no Homebrew), and
+# Apple's cannot use a security key, so signing fails there even though it
+# works in a terminal. Pin the FIDO-capable binary for sk-* signing keys. A
+# program the user already chose (1Password's op-ssh-sign) is left alone.
+pin_fido_signing_program() {
+    local pub_path="$1" program
+    [[ "$PLATFORM" == "macos" ]] || return 0
+    is_security_key_pub "$pub_path" || return 0
+    [[ -z "$(git_cfg_get gpg.ssh.program)" ]] || return 0
+
+    program="$(macos_fido_keygen)"
+    if [[ -z "$program" ]]; then
+        print_warn "Signing with a security key needs a FIDO-capable ssh-keygen, and macOS's own is not — run: brew install openssh, then re-run this script"
+        return 0
+    fi
+    git_cfg_set_global gpg.ssh.program "$program"
+    print_info "Set gpg.ssh.program = ${program} (macOS's own ssh-keygen cannot sign with a security key)"
+}
+
+# True when the signing key <user.signingkey value or key file> is a hybrid
+# post-quantum key.
+is_pq_signing_key() {
+    case "$(signing_key_material "$1")" in
+        "${PQ_SIGNATURE_KEY_TYPE} "*) return 0 ;;
+    esac
+    return 1
+}
+
+# The same PATH problem as pin_fido_signing_program, for a hybrid post-quantum
+# signing key: until Apple ships OpenSSH 10.6, macOS's own ssh-keygen cannot
+# read the key, so GUI clients and IDEs fail to sign. Pin the ssh-keygen on
+# PATH when it can and Apple's cannot. A program the user chose is left alone.
+pin_pq_signing_program() {
+    local signing_key="$1" keygen
+    [[ "$PLATFORM" == "macos" ]] || return 0
+    is_pq_signing_key "$signing_key" || return 0
+    [[ -z "$(git_cfg_get gpg.ssh.program)" ]] || return 0
+    ! ssh_binary_supports_pq_signatures /usr/bin/ssh || return 0
+
+    keygen="$(command -v ssh-keygen 2>/dev/null || true)"
+    if [[ "$keygen" != /* ]] || [[ "$keygen" == /usr/bin/ssh-keygen ]] \
+        || ! ssh_binary_supports_pq_signatures "${keygen%/*}/ssh"; then
+        print_warn "Signing with a ${PQ_SIGNATURE_KEYGEN_TYPE} key needs OpenSSH 10.6+, and no ssh-keygen on PATH has it — run: brew install openssh, then re-run this script"
+        return 0
+    fi
+    git_cfg_set_global gpg.ssh.program "$keygen"
+    print_info "Set gpg.ssh.program = ${keygen} (macOS's own ssh-keygen cannot sign with a ${PQ_SIGNATURE_KEYGEN_TYPE} key)"
+}
+
+# Audit counterpart of pin_pq_signing_program. Hygiene tier for the same
+# reason as audit_fido_signing_program.
+audit_pq_signing_program() {
+    local signing_key="$1"
+    [[ "$PLATFORM" == "macos" ]] || return 0
+    is_pq_signing_key "$signing_key" || return 0
+    [[ -z "$(git_cfg_get gpg.ssh.program)" ]] || return 0
+    ! ssh_binary_supports_pq_signatures /usr/bin/ssh || return 0
+    set_tier hygiene
+    print_warn "user.signingkey is a ${PQ_SIGNATURE_KEYGEN_TYPE} key but gpg.ssh.program is not set — macOS's own ssh-keygen cannot sign with it, so signing fails wherever a newer OpenSSH is not first on PATH (GUI clients, IDEs); re-run without --audit to pin it"
+    set_tier security
+}
+
+# Audit counterpart of pin_fido_signing_program: a security-key signing key
+# on macOS with no pinned program signs in a terminal and fails elsewhere.
+# Hygiene tier — signing works in at least one context, and apply pins it.
+audit_fido_signing_program() {
+    local pub_path="$1"
+    [[ "$PLATFORM" == "macos" ]] || return 0
+    is_security_key_pub "$pub_path" || return 0
+    [[ -z "$(git_cfg_get gpg.ssh.program)" ]] || return 0
+    set_tier hygiene
+    print_warn "user.signingkey is a security key but gpg.ssh.program is not set — macOS's own ssh-keygen cannot sign with it, so signing fails wherever Homebrew is not first on PATH (GUI clients, IDEs); re-run without --audit to pin it"
+    set_tier security
 }
 
 generate_fido2_key() {
@@ -3516,29 +5819,11 @@ generate_fido2_key() {
         fi
     fi
 
-    # On macOS, the system ssh-keygen lacks FIDO2 support. Homebrew's openssh
-    # bundles ssh-sk-helper and builds FIDO2 into its own ssh-keygen binary.
-    # Detect by checking for ssh-sk-helper (NOT by running ssh-keygen, which
-    # would block waiting for a FIDO touch).
+    # On macOS only Homebrew's ssh-keygen can talk to a security key.
     local keygen_cmd="ssh-keygen"
     if [[ "$PLATFORM" = "macos" ]]; then
-        local brew_keygen=""
-        local brew_path brew_dir
-        for brew_path in /opt/homebrew/bin/ssh-keygen /usr/local/bin/ssh-keygen; do
-            [[ -x "$brew_path" ]] || continue
-            # Resolve symlink to find the cellar libexec with ssh-sk-helper
-            local real_path
-            real_path="$(readlink "$brew_path" 2>/dev/null || true)"
-            if [[ -n "$real_path" ]]; then
-                # Relative symlink: resolve against parent dir
-                brew_dir="$(cd "$(dirname "$brew_path")" && cd "$(dirname "$real_path")" && pwd)"
-                if [[ -x "${brew_dir}/../libexec/ssh-sk-helper" ]]; then
-                    brew_keygen="$brew_path"
-                    break
-                fi
-            fi
-        done
-        if [[ -z "$brew_keygen" ]]; then
+        keygen_cmd="$(macos_fido_keygen)"
+        if [[ -z "$keygen_cmd" ]]; then
             print_warn "macOS system ssh-keygen lacks FIDO2 support."
             printf '  Install Homebrew OpenSSH (includes built-in FIDO2):\n' >&2
             printf '    brew install openssh\n' >&2
@@ -3546,7 +5831,6 @@ generate_fido2_key() {
             MISSING_DEPENDENCY=true
             return
         fi
-        keygen_cmd="$brew_keygen"
     fi
 
     # Detect best key type for this hardware
@@ -3554,10 +5838,10 @@ generate_fido2_key() {
     sk_type="$(detect_fido2_sk_type)"
 
     local email
-    email="$(git config --global --get user.email 2>/dev/null || true)"
+    email="$(git_cfg_get user.email)"
     if [[ -z "$email" ]]; then
-        printf '  Enter email for key comment: ' >&2
-        read -r email </dev/tty || email="git-signing"
+        email="$(prompt_line '  Enter email for key comment: ')"
+        [[ -n "$email" ]] || email="git-signing"
     fi
 
     mkdir -p "$SSH_DIR"
@@ -3608,6 +5892,7 @@ generate_fido2_key() {
         # Capture stderr to detect recoverable failures while still showing it
         local tmpstderr keygen_args
         tmpstderr="$(mktemp -t dev-harden-keygen.XXXXXX)"
+        register_temp_path "$tmpstderr"
         keygen_args=(-t "$key_type_label" -C "$email" -f "$key_path")
         if [[ "$resident" = true ]]; then
             keygen_args+=(-O resident)
@@ -3694,15 +5979,11 @@ setup_allowed_signers() {
     fi
 
     local email
-    email="$(git config --global --get user.email 2>/dev/null || true)"
+    email="$(git_cfg_get user.email)"
     if [[ -z "$email" ]]; then
         printf '  %ballowed_signers requires an email to match signatures.%b\n' "$YELLOW" "$RESET" >&2
-        printf '  Enter your email (or press Enter to skip): ' >&2
-        local input_email
-        read -r input_email </dev/tty || input_email=""
-        if [[ -n "$input_email" ]]; then
-            email="$input_email"
-        else
+        email="$(prompt_line '  Enter your email (or press Enter to skip): ')"
+        if [[ -z "$email" ]]; then
             print_warn "No email provided — skipping allowed_signers (signature verification will show 'No principal matched')"
             return
         fi
@@ -3712,12 +5993,11 @@ setup_allowed_signers() {
 
     mkdir -p "$(dirname "$ALLOWED_SIGNERS_FILE")"
 
-    # Check if this entry already exists
-    if [[ -f "$ALLOWED_SIGNERS_FILE" ]]; then
-        if grep -qF "$pub_key" "$ALLOWED_SIGNERS_FILE" 2>/dev/null; then
-            print_info "Signing key already in allowed_signers"
-            return
-        fi
+    # Already listed for THIS address? The same key under an old address does
+    # not count: verification matches the principal, then the key.
+    if allowed_signers_lists "$email" "$(printf '%s' "$pub_key" | awk '{print $2}')"; then
+        print_info "Signing key already in allowed_signers"
+        return
     fi
 
     printf '%s %s\n' "$email" "$pub_key" >> "$ALLOWED_SIGNERS_FILE"
@@ -3728,6 +6008,39 @@ setup_allowed_signers() {
 # SSH config hardening
 # ------------------------------------------------------------------------------
 
+# awk functions shared by every reader and writer of the SSH config, so they
+# agree on what "global scope" means. ssh applies a block to every host when
+# it is "Host" with a "*" pattern and no negation, or "Match all"; the line
+# may carry a trailing comment, trailing whitespace or quoted patterns.
+# Scripts using this start in global scope (in_global = 1 in BEGIN).
+# shellcheck disable=SC2016 # awk source, not shell: $0 must stay literal
+readonly SSH_SCOPE_AWK='
+    BEGIN { in_global = 1 }
+    function ltrim(s) { sub(/^[ \t]+/, "", s); return s }
+    function opens_block(lower) { return lower ~ /^(host|match)[ \t=]/ }
+    function is_directive(lower, name,    sep) {
+        if (index(lower, name) != 1) return 0
+        sep = substr(lower, length(name) + 1, 1)
+        return sep == " " || sep == "\t" || sep == "="
+    }
+    function block_is_global(lower,    args, n, i, has_star, is_match, pattern) {
+        is_match = (lower ~ /^match/)
+        sub(/^(host|match)[ \t=]+/, "", lower)
+        sub(/[ \t]+#.*$/, "", lower)
+        gsub(/"/, "", lower)
+        n = split(lower, args, /[ \t]+/)
+        if (is_match) return (n == 1 && args[1] == "all")
+        has_star = 0
+        for (i = 1; i <= n; i++) {
+            pattern = args[i]
+            if (pattern == "") continue
+            if (substr(pattern, 1, 1) == "!") return 0
+            if (pattern == "*") has_star = 1
+        }
+        return has_star
+    }
+'
+
 # Read the current GLOBAL value of an SSH config directive (empty if absent).
 # Global scope = top-level lines (before any Host/Match block) or lines inside
 # a "Host *" block. Directives inside host-specific blocks do not apply
@@ -3736,50 +6049,27 @@ get_ssh_directive_value() {
     local directive="$1"
     [[ -f "$SSH_CONFIG" ]] || return 0
     local raw
-    raw="$(awk -v d="$(printf '%s' "$directive" | tr '[:upper:]' '[:lower:]')" '
-        function ltrim(s) { sub(/^[ \t]+/, "", s); return s }
-        {
-            line = ltrim($0)
-            lower = tolower(line)
-        }
-        lower ~ /^host[ \t=]/ {
-            rest = substr(line, 5)
-            sub(/^[ \t=]+/, "", rest)
-            in_block = 1
-            global_block = (rest == "*") ? 1 : 0
-            next
-        }
-        lower ~ /^match[ \t=]/ { in_block = 1; global_block = 0; next }
-        in_block && !global_block { next }
-        index(lower, d) == 1 {
-            sep = substr(lower, length(d) + 1, 1)
-            if (sep == " " || sep == "\t" || sep == "=") {
-                val = substr(line, length(d) + 1)
-                sub(/^[ \t=]+/, "", val)
-                print val
-                exit
-            }
+    raw="$(awk -v d="$(printf '%s' "$directive" | tr '[:upper:]' '[:lower:]')" "${SSH_SCOPE_AWK}"'
+        { line = ltrim($0); lower = tolower(line) }
+        opens_block(lower) { in_global = block_is_global(lower); next }
+        !in_global { next }
+        is_directive(lower, d) {
+            val = substr(line, length(d) + 1)
+            sub(/^[ \t=]+/, "", val)
+            print val
+            exit
         }
     ' "$SSH_CONFIG" 2>/dev/null || true)"
     strip_ssh_value "$raw"
 }
 
-# True if the last Host/Match block in the SSH config is exactly "Host *"
+# True if the last Host/Match block in the SSH config applies to every host
 # (meaning new directives can be appended at EOF and land in global scope).
 last_host_block_is_global() {
-    awk '
-        function ltrim(s) { sub(/^[ \t]+/, "", s); return s }
-        {
-            line = ltrim($0)
-            lower = tolower(line)
-        }
-        lower ~ /^host[ \t=]/ {
-            rest = substr(line, 5)
-            sub(/^[ \t=]+/, "", rest)
-            last = (rest == "*") ? 1 : 0
-        }
-        lower ~ /^match[ \t=]/ { last = 0 }
-        END { exit last ? 0 : 1 }
+    awk "${SSH_SCOPE_AWK}"'
+        { lower = tolower(ltrim($0)) }
+        opens_block(lower) { in_global = block_is_global(lower) }
+        END { exit in_global ? 0 : 1 }
     ' "$SSH_CONFIG" 2>/dev/null
 }
 
@@ -3798,7 +6088,8 @@ ssh_directive_needs_change() {
 # authoritative.
 append_ssh_directive() {
     local directive="$1"
-    local value="$2"
+    local value
+    value="$(ssh_quote_value "$2")"
 
     # Make sure the file ends with a newline before appending.
     if [[ -s "$SSH_CONFIG" ]] && [[ -n "$(tail -c 1 "$SSH_CONFIG")" ]]; then
@@ -3826,48 +6117,35 @@ apply_single_ssh_directive() {
     local directive="$1"
     local value="$2"
 
-    local current
-    current="$(get_ssh_directive_value "$directive")"
-
-    if [[ -n "$current" ]]; then
-        # Replace the first GLOBAL-scope occurrence (top-level or inside a
-        # "Host *" block). Occurrences inside host-specific blocks are left
-        # alone — rewriting those would change behavior for that host only
-        # while the global default stayed unset.
-        local tmpfile
-        tmpfile="$(mktemp "${SSH_CONFIG}.XXXXXX")"
-        local replaced=false in_global=true line indent
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            if printf '%s' "$line" | grep -qiE '^[[:space:]]*host[[:space:]=]'; then
-                if printf '%s' "$line" | grep -qE '^[[:space:]]*[Hh][Oo][Ss][Tt][[:space:]=]+\*[[:space:]]*$'; then
-                    in_global=true
-                else
-                    in_global=false
-                fi
-                printf '%s\n' "$line"
-                continue
-            fi
-            if printf '%s' "$line" | grep -qiE '^[[:space:]]*match[[:space:]=]'; then
-                in_global=false
-                printf '%s\n' "$line"
-                continue
-            fi
-            if [[ "$replaced" = false ]] && [[ "$in_global" = true ]] && \
-               printf '%s' "$line" | grep -qi "^[[:space:]]*${directive}[[:space:]=]"; then
-                indent="${line%%[![:space:]]*}"
-                printf '%s%s %s\n' "$indent" "$directive" "$value"
-                replaced=true
-                continue
-            fi
-            printf '%s\n' "$line"
-        done < "$SSH_CONFIG" > "$tmpfile"
-        mv "$tmpfile" "$SSH_CONFIG"
-        chmod 600 "$SSH_CONFIG"
+    if [[ -z "$(get_ssh_directive_value "$directive")" ]]; then
+        # Directive not set globally — append at EOF (single-value fill-the-gap).
+        append_ssh_directive "$directive" "$value"
         return 0
     fi
 
-    # Directive not set globally — append at EOF (single-value fill-the-gap).
-    append_ssh_directive "$directive" "$value"
+    # Replace the first GLOBAL-scope occurrence (top-level or inside a block
+    # that applies to every host). Occurrences inside host-specific blocks are
+    # left alone — rewriting those would change behavior for that host only
+    # while the global default stayed unset. The value travels through the
+    # environment: awk -v would interpret its backslashes.
+    local tmpfile
+    tmpfile="$(mktemp "${SSH_CONFIG}.XXXXXX")"
+    register_temp_path "$tmpfile"
+    SSH_NEW_VALUE="$(ssh_quote_value "$value")" \
+        awk -v name="$directive" "${SSH_SCOPE_AWK}"'
+        { lower = tolower(ltrim($0)) }
+        opens_block(lower) { in_global = block_is_global(lower); print; next }
+        !replaced && in_global && is_directive(lower, tolower(name)) {
+            indent = $0
+            sub(/[^ \t].*$/, "", indent)
+            print indent name " " ENVIRON["SSH_NEW_VALUE"]
+            replaced = 1
+            next
+        }
+        { print }
+    ' "$SSH_CONFIG" > "$tmpfile"
+    mv "$tmpfile" "$SSH_CONFIG"
+    chmod 600 "$SSH_CONFIG"
 }
 
 apply_ssh_directive_group() {
@@ -3911,38 +6189,6 @@ apply_ssh_directive_group() {
         done
         print_info "Applied ${count} SSH directives"
     fi
-}
-
-# Print the key types of all available SSH keys: on-disk pubkeys plus keys
-# loaded in the SSH agent (covers agent-backed setups like 1Password where no
-# private key exists on disk).
-list_ssh_key_types() {
-    local f
-    for f in "${SSH_DIR}"/*.pub; do
-        if [[ -f "$f" ]]; then
-            awk '{print $1}' "$f" 2>/dev/null || true
-        fi
-    done
-    if command -v ssh-add >/dev/null 2>&1; then
-        ssh-add -L 2>/dev/null | awk '{print $1}' || true
-    fi
-}
-
-# True if at least one key passes the hardened algorithm policy.
-has_modern_ssh_key() {
-    local t
-    while IFS= read -r t; do
-        case "$t" in
-            ssh-ed25519|sk-ssh-ed25519*|ecdsa-sha2-*|sk-ecdsa-sha2*) return 0 ;;
-        esac
-    done <<EOF
-$(list_ssh_key_types)
-EOF
-    return 1
-}
-
-has_any_ssh_key() {
-    [[ -n "$(list_ssh_key_types)" ]]
 }
 
 # Print the base64 key blobs (field 2) of every on-disk .pub file in ~/.ssh,
@@ -4126,6 +6372,17 @@ EOF
 # stub matches an agent key, OR there are no agents holding keys at all). When
 # the user is agent-only with no matching stubs, offer to write PUBLIC-KEY stubs
 # plus matching IdentityFile lines; decline (or -y mode) => skip with a warning.
+# True when "IdentitiesOnly yes" would stop keys from being offered right
+# now: a configured IdentityFile is dangling, or keys live only in an agent
+# with neither a global IdentityFile nor a matching .pub stub. Read-only — the
+# shared precondition behind identities_only_guard and the audit.
+identities_only_would_lock_out() {
+    [[ -z "$(list_dangling_identityfiles)" ]] || return 0
+    [[ -z "$(get_ssh_directive_value "IdentityFile")" ]] || return 1
+    [[ -n "$(list_modern_agent_keys)" ]] || return 1
+    ! ssh_pub_stubs_match_agent
+}
+
 identities_only_guard() {
     # First: any IdentityFile (any scope, incl. Include'd) that points at a
     # missing key would make ssh fail under IdentitiesOnly. Resolve or skip.
@@ -4225,7 +6482,7 @@ apply_identity_agent_offer() {
     # it consistent with the signing key's agent avoids the confusing mismatch
     # where, e.g., signing uses Bitwarden but IdentityAgent points at 1Password.
     local signing_key signing_blob preferred=""
-    signing_key="$(git config --global --get user.signingkey 2>/dev/null || true)"
+    signing_key="$(git_cfg_get user.signingkey)"
     case "$signing_key" in
         key::*)
             signing_blob="$(printf '%s' "${signing_key#key::}" | awk '{print $2}')"
@@ -4239,7 +6496,7 @@ apply_identity_agent_offer() {
         # Already set. Only act if it conflicts with the agent holding the
         # signing key — surface it as an opt-in fix (default No) rather than
         # silently leaving a setup that can't sign / may break ssh auth.
-        if [[ -n "$preferred" ]] && [[ "$existing" != "$preferred" ]]; then
+        if [[ -n "$preferred" ]] && [[ "${existing/#\~/$HOME}" != "$preferred" ]]; then
             printf '\n  %bIdentityAgent%b (ssh authentication; does NOT affect commit signing)\n' "$BOLD" "$RESET" >&2
             print_warn "IdentityAgent is set to ${existing},"
             printf '  but your signing key lives in the agent at:\n    %s\n' "$preferred" >&2
@@ -4280,15 +6537,134 @@ EOF
 
     [[ -n "$chosen" ]] || return 0
 
+    # An empty vault agent would redirect ALL ssh authentication to a socket
+    # with nothing to offer. Never do that unattended.
+    local default_answer="y"
+    if [[ -z "$(agent_list_keys "$chosen")" ]]; then
+        if [[ "$AUTO_YES" = true ]]; then
+            print_info "Vault agent at ${chosen} holds no keys — not setting IdentityAgent in -y mode"
+            return 0
+        fi
+        print_warn "The vault agent at ${chosen} currently holds no keys — pointing ssh at it would break key authentication until you add some"
+        default_answer="n"
+    fi
+
     printf '\n  %bIdentityAgent%b (controls which agent ssh uses to AUTHENTICATE to hosts;\n' "$BOLD" "$RESET" >&2
     printf '  this does NOT affect git commit signing, which uses SSH_AUTH_SOCK)\n' >&2
     printf '  Detected a vault agent socket at:\n    %s%s\n' "$chosen" "$reason" >&2
     printf '  Setting IdentityAgent makes ssh use this agent for every host.\n\n' >&2
 
-    if prompt_yn "Add global IdentityAgent ${chosen}?" "y"; then
+    if prompt_yn "Add global IdentityAgent ${chosen}?" "$default_answer"; then
         apply_single_ssh_directive "IdentityAgent" "$chosen"
         print_info "Applied IdentityAgent $chosen"
     fi
+}
+
+# AddKeysToAgent reduces passphrase fatigue so people keep passphrases on
+# their keys; a lifetime makes the agent forget them after a working day.
+# Only fills a gap or replaces the unbounded "yes" — a bounded value the user
+# chose (confirm, ask, another interval) is left alone.
+apply_add_keys_to_agent() {
+    local current recommended
+    current="$(get_ssh_directive_value "AddKeysToAgent")"
+    recommended="$(recommended_add_keys_to_agent)"
+    [[ "$current" != "$recommended" ]] || return 0
+    if [[ -n "$current" ]] && add_keys_value_is_bounded "$current"; then
+        return 0
+    fi
+
+    printf '\n  %bAgent Convenience%b\n' "$BOLD" "$RESET" >&2
+    printf '  AddKeysToAgent loads a key into ssh-agent on first use, so you type the\n' >&2
+    printf '  passphrase once. With a lifetime the agent drops it again afterwards.\n\n' >&2
+    printf '    %-45s %s\n\n' "AddKeysToAgent ${recommended}" "# auto-add keys, forget them after ${recommended}" >&2
+    if prompt_yn "Apply AddKeysToAgent ${recommended}?"; then
+        apply_single_ssh_directive "AddKeysToAgent" "$recommended"
+        print_info "Applied AddKeysToAgent ${recommended}"
+    fi
+}
+
+# The KexAlgorithms value that puts the <supported> hybrid exchanges (newline
+# list) ahead of the <effective> list. With no global KexAlgorithms line the
+# "^" form is used: it prepends to ssh's default set and keeps following it
+# across upgrades. An explicit list the user already wrote is kept in order
+# behind the hybrid exchanges.
+pq_first_kex_value() {
+    local effective="$1" supported="$2"
+    local pq_csv="${supported//$'\n'/,}"
+    if [[ -z "$(get_ssh_directive_value "KexAlgorithms")" ]]; then
+        printf '^%s' "$pq_csv"
+        return 0
+    fi
+    local names=() name out="$pq_csv"
+    IFS=',' read -r -a names <<<"$effective"
+    for name in "${names[@]}"; do
+        case ",${pq_csv}," in
+            *",${name},"*) continue ;;
+        esac
+        out="${out},${name}"
+    done
+    printf '%s' "$out"
+}
+
+# Refusing classical key exchange outright is the stronger setting and a
+# lockout risk: ssh then fails for every server without a hybrid exchange.
+# Offered with a default of No and never applied by -y.
+offer_pq_only_kex() {
+    local supported="$1" state="$2"
+    [[ "$state" == "pq-first" ]] || return 0
+    if [[ "$AUTO_YES" = true ]]; then
+        print_info "Post-quantum-only key exchange is opt-in and never applied by -y: it locks out servers without it. Run dev-harden.sh interactively to enforce it"
+        return 0
+    fi
+
+    local value="${supported//$'\n'/,}"
+    printf '\n  %bPost-quantum-only key exchange%b\n' "$BOLD" "$RESET" >&2
+    printf '  ssh already prefers a post-quantum key exchange. Listing ONLY those makes\n' >&2
+    printf '  ssh refuse a server that cannot do one, instead of silently falling back\n' >&2
+    printf '  to a classical exchange that can be recorded now and decrypted later.\n' >&2
+    printf '  This locks you out of servers without one. In December 2026 that included\n' >&2
+    printf '  Azure DevOps and AWS CodeCommit. Give such a host its own block ABOVE the\n' >&2
+    printf '  global KexAlgorithms line, for example:\n' >&2
+    printf '      Host ssh.dev.azure.com\n' >&2
+    printf '          KexAlgorithms diffie-hellman-group16-sha512,diffie-hellman-group14-sha256\n\n' >&2
+    printf '    KexAlgorithms %s\n\n' "$value" >&2
+    if prompt_yn "Refuse classical key exchange for every host (post-quantum only)?" "n"; then
+        apply_single_ssh_directive "KexAlgorithms" "$value"
+        print_info "Applied KexAlgorithms ${value} (post-quantum only)"
+    fi
+}
+
+# Put a hybrid post-quantum key exchange first when the client supports one
+# and does not already prefer it, then offer the post-quantum-only setting.
+apply_ssh_kex() {
+    local supported effective state value
+    supported="$(ssh_client_pq_kex)"
+    [[ -n "$supported" ]] || return 0
+    effective="$(ssh_config_option "$(ssh_effective_config)" kexalgorithms)"
+    [[ -n "$effective" ]] || return 0
+    state="$(kex_list_state "$effective")"
+
+    if [[ "$state" == "no-pq" ]] || [[ "$state" == "classical-first" ]]; then
+        value="$(pq_first_kex_value "$effective" "$supported")"
+        printf '\n  %bPost-quantum key exchange%b\n' "$BOLD" "$RESET" >&2
+        printf '  ssh is not offering a post-quantum key exchange first, so a session\n' >&2
+        printf '  recorded today can be decrypted once the classical exchange is broken.\n' >&2
+        printf '  This puts the hybrid exchanges first and keeps the classical ones as a\n' >&2
+        printf '  fallback, so no server stops working.\n\n' >&2
+        printf '    KexAlgorithms %s\n\n' "$value" >&2
+        if prompt_yn "Prefer post-quantum key exchange (classical fallback kept)?"; then
+            apply_single_ssh_directive "KexAlgorithms" "$value"
+            effective="$(ssh_config_option "$(ssh_effective_config)" kexalgorithms)"
+            state="$(kex_list_state "$effective")"
+            if [[ "$state" == "no-pq" ]] || [[ "$state" == "classical-first" ]]; then
+                print_warn "KexAlgorithms was written, but ssh still prefers classical key exchange — an included or system-wide file sets it first, and dev-harden does not edit those"
+            else
+                print_info "Applied KexAlgorithms ${value}"
+            fi
+        fi
+    fi
+
+    offer_pq_only_kex "$supported" "$state"
 }
 
 apply_ssh_config() {
@@ -4323,14 +6699,13 @@ apply_ssh_config() {
         "StrictHostKeyChecking"  "accept-new"  "Auto-accept new hosts, reject changed keys" \
         "HashKnownHosts"         "yes"          "Hash hostnames in known_hosts (privacy)"
 
+    apply_ssh_kex
+
     # IdentitiesOnly is gated by a guard (v0.7 3a): applying it blindly can lock
     # out an agent-only user whose keys are not named by any IdentityFile/stub.
     # The guard may write public-key stubs (or skip the directive) before we get
     # here, so apply it separately from the always-safe AddKeysToAgent.
-    apply_ssh_directive_group "Agent Convenience" \
-        "AddKeysToAgent reduces passphrase fatigue so developers actually use
-  passphrase-protected keys instead of disabling the passphrase." \
-        "AddKeysToAgent"  "yes"  "Auto-add keys to ssh-agent after first use"
+    apply_add_keys_to_agent
 
     # IdentityAgent (v0.7 3b): point ssh at a detected vault agent socket.
     apply_identity_agent_offer
@@ -4362,37 +6737,6 @@ apply_ssh_config() {
             print_info "Applied ForwardAgent no"
         fi
     fi
-
-    # Algorithm restrictions need two guards:
-    #  1. OpenSSH < 8.5 spells the option differently, and an unknown option
-    #     in ~/.ssh/config makes EVERY ssh invocation fail
-    #  2. if the user's only keys are RSA/DSA, restricting algorithms locks
-    #     them out of every server those keys authenticate to
-    if [[ -z "$PUBKEY_ALGOS_DIRECTIVE" ]]; then
-        print_info "Skipping SSH pubkey algorithm restrictions (OpenSSH version too old or unknown)"
-        return 0
-    fi
-
-    if ssh_directive_needs_change "$PUBKEY_ALGOS_DIRECTIVE" "$PUBKEY_ALGO_LIST" && \
-       has_any_ssh_key && ! has_modern_ssh_key; then
-        print_warn "Only legacy (RSA/DSA) SSH keys found — restricting pubkey algorithms would LOCK YOU OUT of servers using those keys"
-        if [[ "$AUTO_YES" = true ]]; then
-            print_info "Skipping algorithm restrictions in -y mode. Generate an ed25519 key, then re-run."
-            return 0
-        fi
-        if ! prompt_yn "Apply algorithm restrictions anyway? (breaks RSA/DSA key authentication)" "n"; then
-            print_info "Skipped algorithm restrictions. Generate an ed25519 key, then re-run."
-            return 0
-        fi
-    fi
-
-    apply_ssh_directive_group "Algorithm Restrictions" \
-        "Disables RSA and DSA negotiation entirely. This prevents downgrade attacks
-  to weaker algorithms. May break connections to legacy servers that only
-  support RSA — those servers should be upgraded (RSA-SHA1 deprecated since
-  OpenSSH 8.7)." \
-        "$PUBKEY_ALGOS_DIRECTIVE" "$PUBKEY_ALGO_LIST" \
-            "Ed25519 + ECDSA (software and hardware-backed)"
 }
 
 # ------------------------------------------------------------------------------
@@ -4413,7 +6757,7 @@ print_admin_recommendations() {
     # actually configured — otherwise "require signed commits" / "vigilant mode"
     # are noise the user cannot follow through on. Gate them on the real config.
     local signing_key
-    signing_key="$(git config --global --get user.signingkey 2>/dev/null || true)"
+    signing_key="$(git_cfg_get user.signingkey)"
     if [[ -n "$signing_key" ]]; then
         printf '  • Enable GitHub vigilant mode (Settings → SSH and GPG keys → Flag unsigned commits)\n' >&2
         printf '  • Require signed commits via branch protection (Require signed commits)\n' >&2
@@ -4458,6 +6802,7 @@ safety_review_gate() {
 # ------------------------------------------------------------------------------
 
 main() {
+    install_temp_cleanup
     parse_args "$@"
     safety_review_gate
     detect_platform
@@ -4487,7 +6832,9 @@ main() {
     set_tier security
 
     audit_git_config
-    audit_precommit_hook
+    audit_git_env_overrides
+    audit_global_hooks
+    audit_write_exposure
     audit_global_gitignore
     audit_secret_inventory
     # FR4 advisor runs after the inventory in both --audit and apply phases
@@ -4533,7 +6880,9 @@ main() {
     backup_git_config
     apply_git_config
     apply_precommit_hook
+    apply_prepush_hook
     apply_dispatch_hooks
+    apply_write_protection
     apply_global_gitignore
     apply_secret_permissions
     apply_signing_config

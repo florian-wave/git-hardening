@@ -6,6 +6,83 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+Addresses two external reviews of the 1.0.0 baseline. The first: the hook redirect was undone by its own dispatch stubs, `-y` followed by `--audit` could never pass, and the audit lacked a patched-git check. The second: paths with spaces broke `~/.ssh/config`, commented `Host *` blocks hid insecure SSH settings, the pre-push scan could be sidestepped through a second remote, and apply could overwrite a gitignore or stall under `-y`.
+
+### Security
+- **Dispatch stubs no longer run hooks planted in a git dir.** Every stub forwarded to `.git/hooks/<name>` unconditionally, so a hook dropped by a clone-time file-write bug ran exactly as if `core.hooksPath` were unset. Stubs, and the pre-commit hook, now forward only when the repository opted in through local config (`git config dev-harden.trustLocalHooks true`), which clone never transfers. Untrusted repositories print a one-line notice instead. The audit flags pre-1.1 stubs at security tier, and apply upgrades every hook this script installed (including those from the `git-harden.sh` era) while leaving user-managed hooks alone
+- Stubs look up hooks via `git rev-parse --git-common-dir`, so linked worktrees reach the repository's hooks
+- **New git version check (security tier).** The installed git is compared against the May 2024, January 2025 and July 2025 upstream security releases using per-track minimums (for example 2.43.7 or 2.50.1). Apple's bundled git is judged by its upstream base, with an upgrade hint. Distro-packaged git is reported at hygiene tier with its package version, because distributions backport fixes without changing git's version string
+- **New pre-push gitleaks hook** that scans every commit being pushed, catching `--no-verify`, IDE commits, amends and rebases that the pre-commit scan never sees. `SKIP_GITLEAKS=1` bypasses it once
+- **Environment overrides are audited.** `GIT_SSL_NO_VERIFY`, `GIT_ALLOW_PROTOCOL` and injected config (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`) are flagged in the live environment and in bash/zsh/fish startup files. Injected config is matched by key name and values are never printed
+- **Credential helpers, `safe.directory`, `http.sslVerify`, protocol policy and `core.hooksPath` are audited across the system and global scopes** with git's reset rule. A plaintext `store` in the system gitconfig, or a URL-scoped `credential.<url>.helper=store`, is now visible, and apply neutralises a system-scope store with an empty reset entry in `~/.gitconfig`
+- `http.<url>.sslVerify=false` entries are flagged
+- The audit reads **both** global config files: `~/.config/git/config` and then `~/.gitconfig`. `git config --global --get` silently reads only one of them, so settings (including a plaintext `store` or `sslVerify=false`) in the XDG file were invisible whenever `~/.gitconfig` existed
+- Credential-helper and `safe.directory` repairs remove only the offending values from every global file (URL-scoped stores included), keep the user's other helpers and reset entries in order, and re-check the effective result. A store left in an included or system file is reported instead of claimed fixed
+- Inline `!` credential helpers are never printed, and URL userinfo (`user:token@`) is redacted from printed keys, so `--audit` output cannot leak a token
+- **The pre-push scan is scoped to the remote being pushed to.** A new branch was compared against every remote's tracking refs, so a commit already pushed to a private fork was skipped when the same branch went to a public remote. Only the target remote's refs are excluded now, and a push to a bare URL scans the whole branch
+- **One parser decides what is global in `~/.ssh/config`.** `Host * # comment`, `Host *` with trailing whitespace, `Host "*"` and `Match all` were treated as host-specific: `ForwardAgent yes` under such a block was reported as unset, and apply appended a second `Host *` block that ssh never reached while the audit passed
+- **Write protection.** The hooks directory, hooks, `~/.ssh`, `~/.ssh/config` and global git config files are flagged (security tier) when other users can write to them, and apply removes that access. Group write under the user's private group is accepted
+- A `GIT_SSH_COMMAND` or `core.sshCommand` that disables host key checking (`StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null`) is flagged, in the environment, in shell rc files and in config
+- `GIT_ALLOW_PROTOCOL` is judged against an allowlist: anything other than `https` and `ssh` is flagged. Listing `file` re-enables file-based submodule clones
+- Injected config that touches signing (`commit.gpgsign`, `tag.gpgsign`, `gpg.*`, `user.signingkey`) is flagged, and a `GIT_CONFIG_COUNT` beyond the 1000 inspected keys is reported instead of silently truncated
+- Credentials embedded in files pulled in by `include.path` / `includeIf.*.path` are found (one level)
+- `fsck.<id> = ignore` overrides for the checks that block malicious repositories (`gitmodules*`, `hasDot*`, symlinked dot-files) are reported
+- A template directory whose `config` sets `dev-harden.trustLocalHooks` is reported: it pre-trusts every new repository
+- Private keys in `~/.ssh` readable by group/other are flagged and fixed with the other permission findings
+
+### Added — Post-quantum readiness
+- **SSH key exchange is audited and hardened.** The audit reads the effective `KexAlgorithms` with `ssh -G`. A client that supports a hybrid post-quantum exchange (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`) but does not prefer it is a security-tier finding, and apply, including `-y`, puts the hybrid exchanges first while keeping the classical fallback. A client with no hybrid exchange (OpenSSH before 8.5) is hygiene tier
+- **Post-quantum-only key exchange is an interactive opt-in.** The prompt defaults to No and `-y` never applies it, because it locks out servers without a hybrid exchange (Azure DevOps and AWS CodeCommit in December 2026)
+- A global `WarnWeakCrypto no` is flagged, and host blocks that pin a classical key exchange are listed
+- **git over HTTPS advisory.** The audit reports whether the TLS library behind `git-remote-https` can do a hybrid key exchange. On macOS it cannot: Apple's and Homebrew's git both link Apple's libcurl (LibreSSL)
+- **The hybrid `ssh-mldsa44-ed25519` key type (OpenSSH 10.6) is recognised** in the key hygiene audit, the signing pickers, `allowed_signers` handling and `--reset-signing`. Before, it was reported as an unknown type and could not be selected for signing
+- The signing wizard can generate a hybrid `mldsa44-ed25519` signing key (option `p`, OpenSSH 10.6+). A hardware-backed key stays the recommendation, and the wizard warns that forges may not accept the hybrid key yet
+- On macOS, `gpg.ssh.program` is pinned for a hybrid signing key when Apple's `ssh-keygen` cannot read it, as it already is for security keys
+- The EC2 guide pins a post-quantum-only key exchange on the `prov-*` hosts that carry secrets
+
+### Added
+- Secret inventory covers gcloud's `credentials.db`/`access_tokens.db`, static AWS keys in `~/.aws/config`, the Azure CLI token cache, `~/.vault-token`, unencrypted `rclone.conf`, wrangler, Netlify, Vercel and Fly.io login tokens, credentials embedded in the global git config (URL passwords, `Authorization` extraHeader, inline helper secrets) and secret-shaped strings in shell history. Detections need a non-empty value, so logged-out configs are not flagged
+- After enabling signing, the wizard explains how to register the key as a **Signing key** on GitHub, GitLab and Gitea/Forgejo, and prints the public key
+- `--reset-signing` can revoke the retired key for local verification via `gpg.ssh.revocationFile` (interactive only, default No)
+- Five SVG diagrams in the EC2/1Password zero-plaintext guide (`docs/guides/assets/`), each embedded with descriptive alt text: the **secret lifecycle** (vault → `op read` → pipe → SSH-over-SSM → `systemd-creds` seal → TPM-sealed blob → PID 1 unseal → ramfs `$CREDENTIALS_DIRECTORY`), the **two authorization anchors** (biometric laptop door vs. AWS/IAM control-plane door, which reaches the same instance with zero biometrics), the **transport stack** (the eight hops of `ssh prov-i-…` and what credential each consumes), the **Track A vs. Track B blast radius** (the forwarded agent socket as a signing oracle), and the **`--with-key=host` variant** (key file and ciphertext on the same EBS volume — the at-rest guarantee is gone). Diagrams use literal colors only: CSS custom properties and `@media` queries render black in resvg-based previews (Zed)
+
+### Changed
+- SSH key hygiene labels ed25519 and FIDO2 keys "classical, not post-quantum" (still `[OK]`), and no longer tells RSA, DSA and ECDSA holders that ed25519 is the end state: the advice names the hybrid type where the client supports it
+- **`-y` followed by `--audit` now passes.** Missing signing with no key configured, `core.symlinks`, and `IdentitiesOnly` when it would lock out agent keys are hygiene tier, because `-y` deliberately does not apply them. A configured-but-broken signing key stays security tier
+- Settings whose git default already is the recommended value (`transfer.bundleURI`, `submodule.recurse`, `protocol.ext.allow`, `protocol.file.allow`, `protocol.version`) count as OK when unset. Protocols are judged by their effective policy, and `fetch`/`receive.fsckObjects` inherit `transfer.fsckObjects`
+- `core.symlinks=false` is only offered while git predates the CVE-2024-32002 fix, interactively, defaulting to No
+- `-y` writes a global `IdentityAgent` only when the vault agent holds at least one key
+- `AddKeysToAgent` is set to an `8h` lifetime instead of `yes` (OpenSSH >= 8.2). Bounded values such as `confirm` are accepted and kept
+- `protocol.version` moved to preference tier; `core.protectNTFS`/`protectHFS` moved to hygiene tier
+- The default secret-inventory scan depth is 4 instead of 2
+- The 1Password advisor's `op item create` example reads the secret with `read -rs` and pipes a template into `op item create -`, so it never lands in argv or shell history
+- The reflog-retention prompt and docs state the trade-off: amended-away secrets stay recoverable for longer
+- **Symlinked credential files are read through the link.** Fixed-path inventory entries, the global git config and shell rc files managed by Home Manager, Stow or chezmoi were reported unread, which flagged every clean symlinked `~/.gitconfig` as "embedded credentials" and failed `--audit` for good. Permissions are judged by the link's target, and links are never queued for `chmod`. The `$HOME` walk still does not follow links
+- SSH key algorithm findings (ECDSA, RSA, DSA) are hygiene tier: `-y` cannot change a key, so they no longer fail `--audit`
+- The audit accepts git's default global gitignore (`$XDG_CONFIG_HOME/git/ignore`) when `core.excludesFile` is unset, and `core.hooksPath` / `gpg.ssh.allowedSignersFile` written as an absolute path instead of `~/…`
+- `url."https://".insteadOf` is treated as the multi-valued key it is: `http://` is added next to existing rewrites
+- A file-based `user.signingkey` is checked against `allowed_signers` like an agent key
+
+### Removed
+- `PubkeyAcceptedAlgorithms` is no longer applied. It only restricts the client's own key algorithms, so it gave no downgrade protection and could lock out RSA users. Existing lines are left in place
+- `merge.ff=only` is no longer applied (it blocked ordinary merges; `pull.ff=only` already guards pulls). The audit mentions a leftover value
+- `core.fsmonitor=false` is no longer applied; `core.fsmonitor=true` (git's built-in daemon) is accepted
+
+### Fixed
+- FIDO security-key handles (`sk-ssh-ed25519`, `sk-ecdsa`) are no longer reported as "unencrypted private key, import into a vault"
+- Several test assertions of the form `! grep …` could never fail under bash 3.2; they now use `run` + `assert_failure`
+- **`IdentityAgent` and `IdentityFile` values containing a space are written quoted.** The 1Password socket path on macOS (`…/Group Containers/…`) was written bare, and ssh then refused the whole config. Quoted values followed by whitespace or a comment are read back correctly, and an existing `IdentityAgent "~/…"` no longer counts as a different agent than the same expanded path
+- **Apply never overwrites an existing global gitignore.** With `core.excludesFile` unset, a populated `~/.config/git/ignore` was replaced by the template. Missing secret patterns are appended instead
+- **`-y` never reads from the terminal.** A missing `user.name`/`user.email` made `-y` wait for input; it now skips `user.useConfigOnly` with a warning. The identity is also found when it lives in `~/.config/git/config` or the system scope
+- Apply no longer aborts (exit 5) on a key that appears more than once in the global config, or on `pull.rebase` set outside `~/.gitconfig`
+- A URL-scoped credential helper cleared by a later empty value is no longer reported as an active plaintext store
+- `setup_allowed_signers` adds the current address when the key is only listed under another one
+- `--reset-signing` removes a `key::` agent key from `allowed_signers`, and clears signing settings from both global config files
+- Dispatch stubs that lost their executable bit are reported and repaired
+- The config backup covers every global file, wherever `XDG_CONFIG_HOME` or `GIT_CONFIG_GLOBAL` put it
+- Temp files are removed on every exit, including Ctrl-C at a key touch or passphrase prompt
+- **Security-key signing on macOS pins a FIDO-capable `ssh-keygen`.** Apple's `/usr/bin/ssh-keygen` cannot sign with an `sk-*` key ("No FIDO SecurityKeyProvider specified"), and it is the one GUI clients and IDEs get. Enabling signing with a security key now sets `gpg.ssh.program` to Homebrew's binary unless a program is already chosen, the audit reports the gap, and the signing smoke test runs the program git will run
+
 ## [1.0.0] - 2026-06-29
 
 First stable release: consolidates agent-backed keys (v0.7) and the plaintext secret inventory + 1Password migration advisor (v0.8), plus a round of UX and multi-agent correctness fixes. Tracking: issues #56, #57.
